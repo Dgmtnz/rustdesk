@@ -148,6 +148,9 @@ pub trait TraitCapturer {
 
     #[cfg(feature = "vram")]
     fn set_output_texture(&mut self, texture: bool);
+
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    fn set_dmabuf_passthrough(&mut self, _enable: bool) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,10 +182,24 @@ pub trait TraitPixelBuffer {
     fn pixfmt(&self) -> Pixfmt;
 }
 
+#[cfg(all(target_os = "linux", feature = "drm"))]
+pub struct DmaBufFrame {
+    pub fd: std::os::unix::io::OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub modifier: u64,
+    pub num_planes: u32,
+    pub offsets: [u32; 4],
+    pub pitches: [u32; 4],
+}
+
 #[cfg(not(any(target_os = "ios")))]
 pub enum Frame<'a> {
     PixelBuffer(PixelBuffer<'a>),
     Texture((*mut c_void, usize)),
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DmaBuf(DmaBufFrame),
 }
 
 #[cfg(not(any(target_os = "ios")))]
@@ -191,6 +208,8 @@ impl Frame<'_> {
         match self {
             Frame::PixelBuffer(pixelbuffer) => !pixelbuffer.data().is_empty(),
             Frame::Texture((texture, _)) => !texture.is_null(),
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            Frame::DmaBuf(dmabuf) => dmabuf.width > 0 && dmabuf.height > 0 && dmabuf.num_planes > 0,
         }
     }
 
@@ -206,6 +225,8 @@ impl Frame<'_> {
                 Ok(EncodeInput::YUV(yuv))
             }
             Frame::Texture(texture) => Ok(EncodeInput::Texture(*texture)),
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            Frame::DmaBuf(dmabuf) => Ok(EncodeInput::DmaBuf(dmabuf)),
         }
     }
 }
@@ -215,12 +236,16 @@ pub enum EncodeInput<'a> {
     Texture((*mut c_void, usize)),
     #[cfg(all(windows, feature = "vram"))]
     Repeat,
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    DmaBuf(&'a DmaBufFrame),
 }
 
 impl<'a> EncodeInput<'a> {
     pub fn yuv(&self) -> ResultType<&'_ [u8]> {
         match self {
             Self::YUV(f) => Ok(f),
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            Self::DmaBuf(_) => bail!("encoder does not accept DMA-BUF input"),
             _ => bail!("not pixelfbuffer frame"),
         }
     }
@@ -228,6 +253,8 @@ impl<'a> EncodeInput<'a> {
     pub fn texture(&self) -> ResultType<(*mut c_void, usize)> {
         match self {
             Self::Texture(f) => Ok(*f),
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            Self::DmaBuf(_) => bail!("encoder does not accept DMA-BUF input"),
             _ => bail!("not texture frame"),
         }
     }

@@ -73,6 +73,11 @@ pub trait EncoderApi {
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool;
 
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    fn input_dmabuf(&self) -> bool {
+        false
+    }
+
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
     fn set_fps(&mut self, _fps: u32) {}

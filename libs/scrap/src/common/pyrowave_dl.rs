@@ -68,10 +68,21 @@ pub type pyrowave_message_cb =
     Option<unsafe extern "C" fn(userdata: *mut c_void, msg: *const c_char)>;
 
 // Vulkan ABI types used by pyrowave.h.
-// Non-dispatchable handles are always 64-bit across 32-bit and 64-bit platforms.
+// Dispatchable handles are pointer-sized; non-dispatchable handles are always 64-bit.
+pub type VkInstance = *mut c_void;
+pub type VkPhysicalDevice = *mut c_void;
+pub type VkDevice = *mut c_void;
 pub type VkImage = u64;
 pub type VkSemaphore = u64;
+pub type VkDeviceSize = u64;
+pub type VkStructureType = i32;
 pub type VkFormat = i32;
+pub type VkImageCreateFlags = u32;
+pub type VkImageType = i32;
+pub type VkSampleCountFlagBits = u32;
+pub type VkImageTiling = i32;
+pub type VkImageUsageFlags = u32;
+pub type VkSharingMode = i32;
 pub type VkImageAspectFlagBits = u32;
 pub type VkImageUsageFlagBits = u32;
 pub type VkComponentSwizzle = i32;
@@ -86,6 +97,33 @@ pub type VkSamplerYcbcrRange = i32;
 
 pub const VK_QUEUE_GRAPHICS_BIT: VkQueueFlagBits = 0x0000_0001;
 pub const VK_QUEUE_COMPUTE_BIT: VkQueueFlagBits = 0x0000_0002;
+
+pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: VkStructureType = 14;
+pub const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: VkStructureType =
+    1_000_158_004;
+pub const VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: VkStructureType = 1_000_147_000;
+
+pub const VK_IMAGE_TYPE_2D: VkImageType = 1;
+pub const VK_SAMPLE_COUNT_1_BIT: VkSampleCountFlagBits = 0x0000_0001;
+pub const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: VkImageTiling = 1_000_158_000;
+pub const VK_IMAGE_USAGE_SAMPLED_BIT: VkImageUsageFlagBits = 0x0000_0004;
+pub const VK_SHARING_MODE_EXCLUSIVE: VkSharingMode = 0;
+pub const VK_IMAGE_LAYOUT_UNDEFINED: VkImageLayout = 0;
+pub const VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: VkImageCreateFlags = 0x0000_0008;
+pub const VK_IMAGE_ASPECT_COLOR_BIT: VkImageAspectFlagBits = 0x0000_0001;
+pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: VkExternalMemoryHandleTypeFlagBits =
+    0x0000_0200;
+pub const VK_QUEUE_FAMILY_EXTERNAL: u32 = !1u32;
+
+pub const VK_FORMAT_R8_UNORM: VkFormat = 9;
+pub const VK_FORMAT_R8G8_UNORM: VkFormat = 16;
+pub const VK_FORMAT_R8G8B8A8_UNORM: VkFormat = 37;
+pub const VK_FORMAT_B8G8R8A8_UNORM: VkFormat = 44;
+pub const VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: VkFormat = 1_000_156_003;
+
+pub const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: VkColorSpaceKHR = 0;
+pub const VK_SAMPLER_YCBCR_RANGE_ITU_FULL: VkSamplerYcbcrRange = 0;
+pub const VK_SAMPLER_YCBCR_RANGE_ITU_NARROW: VkSamplerYcbcrRange = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,9 +141,66 @@ pub struct VkExtent2D {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct VkExtent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct VkRect2D {
     pub offset: VkOffset2D,
     pub extent: VkExtent2D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VkSubresourceLayout {
+    pub offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+    pub row_pitch: VkDeviceSize,
+    pub array_pitch: VkDeviceSize,
+    pub depth_pitch: VkDeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImageCreateInfo {
+    pub s_type: VkStructureType,
+    pub p_next: *const c_void,
+    pub flags: VkImageCreateFlags,
+    pub image_type: VkImageType,
+    pub format: VkFormat,
+    pub extent: VkExtent3D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub samples: VkSampleCountFlagBits,
+    pub tiling: VkImageTiling,
+    pub usage: VkImageUsageFlags,
+    pub sharing_mode: VkSharingMode,
+    pub queue_family_index_count: u32,
+    pub p_queue_family_indices: *const u32,
+    pub initial_layout: VkImageLayout,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImageDrmFormatModifierExplicitCreateInfoEXT {
+    pub s_type: VkStructureType,
+    pub p_next: *const c_void,
+    pub drm_format_modifier: u64,
+    pub drm_format_modifier_plane_count: u32,
+    pub p_plane_layouts: *const VkSubresourceLayout,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkImageFormatListCreateInfo {
+    pub s_type: VkStructureType,
+    pub p_next: *const c_void,
+    pub view_format_count: u32,
+    pub p_view_formats: *const VkFormat,
 }
 
 #[repr(C)]
@@ -237,6 +332,12 @@ pub type FnDeviceReportPerformanceStats =
 pub type FnDeviceSetQueueType =
     unsafe extern "C" fn(pyrowave_device, VkQueueFlagBits) -> pyrowave_result;
 pub type FnDeviceConfirmInteropSupport = unsafe extern "C" fn(pyrowave_device) -> bool;
+pub type FnDeviceGetVkDeviceHandles = unsafe extern "C" fn(
+    pyrowave_device,
+    *mut VkInstance,
+    *mut VkPhysicalDevice,
+    *mut VkDevice,
+);
 
 pub type FnImageCreate =
     unsafe extern "C" fn(*const pyrowave_image_create_info, *mut pyrowave_image) -> pyrowave_result;
@@ -313,6 +414,7 @@ pub struct PyroWaveLib {
     pub device_report_performance_stats: FnDeviceReportPerformanceStats,
     pub device_set_queue_type: FnDeviceSetQueueType,
     pub device_confirm_interop_support: FnDeviceConfirmInteropSupport,
+    pub device_get_vk_device_handles: FnDeviceGetVkDeviceHandles,
     pub image_create: FnImageCreate,
     pub image_get_image_view: FnImageGetImageView,
     pub image_destroy: FnImageDestroy,
@@ -389,6 +491,10 @@ fn load_from_os_str(name: &OsStr) -> Result<PyroWaveLib, String> {
             device_confirm_interop_support: load_sym(
                 &lib,
                 b"pyrowave_device_confirm_interop_support",
+            )?,
+            device_get_vk_device_handles: load_sym(
+                &lib,
+                b"pyrowave_device_get_vk_device_handles",
             )?,
             image_create: load_sym(&lib, b"pyrowave_image_create")?,
             image_get_image_view: load_sym(&lib, b"pyrowave_image_get_image_view")?,
@@ -524,5 +630,10 @@ mod tests {
         assert_eq!(size_of::<pyrowave_rate_control>(), 8);
         assert_eq!(size_of::<pyrowave_scaled_encode_info>(), 88);
         assert_eq!(size_of::<pyrowave_decoder_create_info>(), 24);
+        assert_eq!(size_of::<VkExtent3D>(), 12);
+        assert_eq!(size_of::<VkSubresourceLayout>(), 40);
+        assert_eq!(size_of::<VkImageCreateInfo>(), 88);
+        assert_eq!(size_of::<VkImageDrmFormatModifierExplicitCreateInfoEXT>(), 40);
+        assert_eq!(size_of::<VkImageFormatListCreateInfo>(), 32);
     }
 }

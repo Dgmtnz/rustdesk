@@ -692,6 +692,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     };
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    c.set_dmabuf_passthrough(encoder.input_dmabuf());
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -723,6 +725,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(target_os = "linux")]
     let mut would_block_count = 0u32;
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let mut dmabuf_screenshot_retries: u8 = 0;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
@@ -815,6 +819,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        let mut sync_dmabuf_passthrough: Option<bool> = None;
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -822,68 +828,119 @@ fn run(vs: VideoService) -> ResultType<()> {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
-                        let restore_vram = screenshot.restore_vram;
-                        let (msg, w, h, data) = match &frame {
-                            scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
-                                Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
-                                Err(e) => {
-                                    let serr = e.to_string();
-                                    log::error!(
-                                        "Failed to convert the pix format into rgba, {}",
-                                        &serr
-                                    );
-                                    (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
-                                }
-                            },
-                            scrap::Frame::Texture(_) => {
-                                if restore_vram {
-                                    // Already set one time, just ignore to break infinite loop.
-                                    // Though it's unreachable, this branch is kept to avoid infinite loop.
-                                    (
-                                        "Please change codec and try again.".to_owned(),
-                                        0,
-                                        0,
-                                        vec![],
-                                    )
-                                } else {
-                                    #[cfg(all(windows, feature = "vram"))]
-                                    VRamEncoder::set_not_use(sp.name(), true);
-                                    screenshot.restore_vram = true;
-                                    SCREENSHOTS
-                                        .lock()
-                                        .unwrap()
-                                        .insert(screenshot_key, screenshot);
-                                    _raii.try_vram = false;
-                                    bail!("SWITCH");
-                                }
+                        #[cfg(all(target_os = "linux", feature = "drm"))]
+                        let defer_dmabuf = matches!(&frame, scrap::Frame::DmaBuf(_))
+                            && dmabuf_screenshot_retries < 3;
+                        #[cfg(not(all(target_os = "linux", feature = "drm")))]
+                        let defer_dmabuf = false;
+                        if defer_dmabuf {
+                            #[cfg(all(target_os = "linux", feature = "drm"))]
+                            {
+                                dmabuf_screenshot_retries += 1;
+                                sync_dmabuf_passthrough = Some(false);
                             }
-                        };
-                        std::thread::spawn(move || {
-                            handle_screenshot(screenshot, msg, w, h, data);
-                        });
-                        if restore_vram {
-                            bail!("SWITCH");
+                            SCREENSHOTS
+                                .lock()
+                                .unwrap()
+                                .insert(screenshot_key, screenshot);
+                        } else {
+                            let restore_vram = screenshot.restore_vram;
+                            let (msg, w, h, data) = match &frame {
+                                scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
+                                    Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
+                                    Err(e) => {
+                                        let serr = e.to_string();
+                                        log::error!(
+                                            "Failed to convert the pix format into rgba, {}",
+                                            &serr
+                                        );
+                                        (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
+                                    }
+                                },
+                                scrap::Frame::Texture(_) => {
+                                    if restore_vram {
+                                        // Already set one time, just ignore to break infinite loop.
+                                        // Though it's unreachable, this branch is kept to avoid infinite loop.
+                                        (
+                                            "Please change codec and try again.".to_owned(),
+                                            0,
+                                            0,
+                                            vec![],
+                                        )
+                                    } else {
+                                        #[cfg(all(windows, feature = "vram"))]
+                                        VRamEncoder::set_not_use(sp.name(), true);
+                                        screenshot.restore_vram = true;
+                                        SCREENSHOTS
+                                            .lock()
+                                            .unwrap()
+                                            .insert(screenshot_key, screenshot);
+                                        _raii.try_vram = false;
+                                        bail!("SWITCH");
+                                    }
+                                }
+                                #[cfg(all(target_os = "linux", feature = "drm"))]
+                                scrap::Frame::DmaBuf(_) => (
+                                    "Screenshot unavailable on DMA-BUF frame.".to_owned(),
+                                    0,
+                                    0,
+                                    vec![],
+                                ),
+                            };
+                            std::thread::spawn(move || {
+                                handle_screenshot(screenshot, msg, w, h, data);
+                            });
+                            #[cfg(all(target_os = "linux", feature = "drm"))]
+                            if dmabuf_screenshot_retries > 0 {
+                                dmabuf_screenshot_retries = 0;
+                                sync_dmabuf_passthrough = Some(encoder.input_dmabuf());
+                            }
+                            if restore_vram {
+                                bail!("SWITCH");
+                            }
                         }
                     }
 
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    static_refresh.on_frame(&frame);
-                    let result = handle_one_frame(
-                        display_idx,
-                        &sp,
-                        frame,
-                        ms,
-                        &mut encoder,
-                        recorder.clone(),
-                        &mut encode_fail_counter,
-                        &mut first_frame,
-                        &mut encoder_warmed_up,
-                        capture_width,
-                        capture_height,
-                    )?;
-                    static_refresh.on_frame_encoded(&result);
-                    frame_controller.set_send(now, result.send_conn_ids);
-                    send_counter += 1;
+                    #[cfg(all(target_os = "linux", feature = "drm"))]
+                    let stale_dmabuf =
+                        matches!(&frame, scrap::Frame::DmaBuf(_)) && !encoder.input_dmabuf();
+                    #[cfg(not(all(target_os = "linux", feature = "drm")))]
+                    let stale_dmabuf = false;
+                    if stale_dmabuf {
+                        #[cfg(all(target_os = "linux", feature = "drm"))]
+                        {
+                            sync_dmabuf_passthrough = Some(false);
+                        }
+                    } else {
+                        #[cfg(all(target_os = "linux", feature = "drm"))]
+                        let was_dmabuf = encoder.input_dmabuf();
+                        let input = match &frame {
+                            #[cfg(all(target_os = "linux", feature = "drm"))]
+                            scrap::Frame::DmaBuf(dmabuf) => EncodeInput::DmaBuf(dmabuf),
+                            _ => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
+                        };
+                        static_refresh.on_frame(&input);
+                        let result = handle_one_frame(
+                            display_idx,
+                            &sp,
+                            input,
+                            ms,
+                            &mut encoder,
+                            recorder.clone(),
+                            &mut encode_fail_counter,
+                            &mut first_frame,
+                            &mut encoder_warmed_up,
+                            capture_width,
+                            capture_height,
+                        )?;
+                        static_refresh.on_frame_encoded(&result);
+                        frame_controller.set_send(now, result.send_conn_ids);
+                        send_counter += 1;
+                        #[cfg(all(target_os = "linux", feature = "drm"))]
+                        if was_dmabuf && !encoder.input_dmabuf() {
+                            sync_dmabuf_passthrough = Some(false);
+                        }
+                    }
                 }
                 #[cfg(windows)]
                 {
@@ -897,6 +954,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
             Err(err) => Err(err),
         };
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        if let Some(enable) = sync_dmabuf_passthrough {
+            c.set_dmabuf_passthrough(enable);
+        }
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
@@ -1309,6 +1370,8 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    let was_dmabuf = matches!(&frame, EncodeInput::DmaBuf(_)) && encoder.input_dmabuf();
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
@@ -1324,6 +1387,17 @@ fn handle_one_frame(
             send_conn_ids = sp.send_video_frame(msg);
         }
         Err(e) => {
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            if was_dmabuf && !encoder.input_dmabuf() {
+                *first_frame = first;
+                log::warn!(
+                    "DMA-BUF zero-copy encode unavailable ({e:?}); falling back to CPU upload"
+                );
+                return Ok(static_refresh::FrameEncodeResult {
+                    send_conn_ids,
+                    vpx_no_output,
+                });
+            }
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
             *encode_fail_counter += 1;
             // Encoding errors are not frequent except on Android

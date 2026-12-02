@@ -36,10 +36,24 @@ const MAX_REPEATS: u8 = 3;
 const STILL_AFTER: Duration = Duration::from_millis(100);
 const STILL_FPS: u8 = 30;
 
+enum SlotFrame {
+    Pixels {
+        w: usize,
+        h: usize,
+        fmt: Pixfmt,
+        plane_rotation: Option<u32>,
+        buf: Vec<u8>,
+    },
+    DmaBuf {
+        plane_rotation: Option<u32>,
+        frame: scrap::DmaBufFrame,
+    },
+}
+
 struct FrameSlot {
-    // Row stride is `pixels.len() / height`, possibly padded; the format and the plane rotation
-    // the producer read for this frame (`DmabufDesc::plane_rotation`) are per frame.
-    latest: Option<(usize, usize, Pixfmt, Option<u32>, Vec<u8>)>,
+    // Row stride for `Pixels` is `buf.len() / h`, possibly padded; the format and the plane
+    // rotation the producer read for this frame (`DmabufDesc::plane_rotation`) are per frame.
+    latest: Option<SlotFrame>,
     // TWO slots: two buffers can be idle at once -- the receive path takes one and publishes in two
     // SEPARATE acquisitions, so the encoder can hand its borrow back in between.
     free: [Option<Vec<u8>>; 2],
@@ -55,10 +69,26 @@ impl FrameSlot {
         plane_rotation: Option<u32>,
         buf: Vec<u8>,
     ) {
-        if let Some((.., old)) = self.latest.take() {
+        if let Some(SlotFrame::Pixels { buf: old, .. }) = self.latest.take() {
             self.recycle(old);
         }
-        self.latest = Some((w, h, fmt, plane_rotation, buf));
+        self.latest = Some(SlotFrame::Pixels {
+            w,
+            h,
+            fmt,
+            plane_rotation,
+            buf,
+        });
+    }
+
+    fn publish_dmabuf(&mut self, plane_rotation: Option<u32>, frame: scrap::DmaBufFrame) {
+        if let Some(SlotFrame::Pixels { buf: old, .. }) = self.latest.take() {
+            self.recycle(old);
+        }
+        self.latest = Some(SlotFrame::DmaBuf {
+            plane_rotation,
+            frame,
+        });
     }
 
     fn recycle(&mut self, buf: Vec<u8>) {
@@ -96,6 +126,8 @@ struct Shared {
     // 0 until the first frame() call, which keeps the producer on its old 33 ms tick.
     demand_fps: std::sync::atomic::AtomicU8,
     pace: Mutex<EncoderPace>,
+    // Enabled when the active encoder can consume raw scanout DMA-BUF fds directly (zero-copy).
+    dmabuf_passthrough: AtomicBool,
 }
 
 /// The encoder's own time per frame: from a frame() call that returned a frame to the next call,
@@ -509,6 +541,7 @@ impl IpcDrmCapturer {
             cal_context: Mutex::new(None),
             demand_fps: std::sync::atomic::AtomicU8::new(0),
             pace: Mutex::new(EncoderPace::default()),
+            dmabuf_passthrough: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<ResultType<(Vec<DrmDisplayInfo>, usize)>>();
@@ -605,6 +638,21 @@ impl IpcDrmCapturer {
             );
         }
     }
+    fn mark_got_frame(&mut self) {
+        if !self.got_frame {
+            // Clear ONLY the streak: `rapid_builds` is for a display that delivers a first
+            // frame then fails, and `prefer_cpu` is written on the recv thread.
+            self.got_frame = true;
+            if let Some(key) = &self.connector {
+                if let Some(h) = DRM_DISPLAY_HEALTH.lock().unwrap().get_mut(key) {
+                    h.zero_frame_streak = 0;
+                    h.demotes = 0;
+                    h.since = Instant::now();
+                    h.fallback_rejected = false;
+                }
+            }
+        }
+    }
 }
 
 impl Drop for IpcDrmCapturer {
@@ -614,6 +662,12 @@ impl Drop for IpcDrmCapturer {
 }
 
 impl TraitCapturer for IpcDrmCapturer {
+    fn set_dmabuf_passthrough(&mut self, enable: bool) {
+        self.shared
+            .dmabuf_passthrough
+            .store(enable, Ordering::Release);
+    }
+
     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
         // video_service passes its spf as the timeout: that, and how busy it is between calls, is
         // the rate the producer is asked for.
@@ -640,104 +694,147 @@ impl TraitCapturer for IpcDrmCapturer {
                     self.shared.cv.wait_timeout(slot, deadline - now).unwrap();
                 slot = guard;
             }
-            if let Some((w, h, fmt, plane_rotation, buf)) = slot.latest.take() {
-                drop(slot);
-                drop(waited);
-                // A layout change bumps the generation and is otherwise invisible here (mode
-                // and framebuffer keep their size). Rebuild for the new transform; not counted
-                // against health: the layout moved, the display did not fail.
-                if scrap::wayland::display::wayland_snapshot_generation() != self.snapshot_gen {
-                    self.shared.slot.lock().unwrap().recycle(buf);
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("drm: display {} layout changed; rebuilding", self.display),
-                    ));
-                }
-                // The angle this frame still has to be turned by: the output transform, unless
-                // the plane rotated the scanout itself (per frame, since only the producer can
-                // see the plane). Frames arrive in scanout orientation, the session was
-                // sized rotated, so the guard compares rotated dims: a plane that rotated 90 in
-                // hardware hands over a portrait scanout and `t` is 0, a plane that did not hands
-                // over the landscape mode and `t` is 90; both land on the session size.
-                // convert_to_yuv only refuses a LARGER source (a smaller one leaves stale edges);
-                // first frame: CRTC mode vs scanout fb.
-                let t = frame_transform(self.transform, plane_rotation, self.primary_rotation);
-                let (fw, fh) = rotated_dims(t, w, h);
-                if self.session_size.is_some_and(|(sw, sh)| (fw, fh) != (sw, sh)) {
-                    self.shared.slot.lock().unwrap().recycle(buf);
-                    if !self.got_frame {
-                        self.note_session_without_frame();
+            match slot.latest.take() {
+                Some(SlotFrame::Pixels {
+                    w,
+                    h,
+                    fmt,
+                    plane_rotation,
+                    buf,
+                }) => {
+                    drop(slot);
+                    drop(waited);
+                    // A layout change bumps the generation and is otherwise invisible here (mode
+                    // and framebuffer keep their size). Rebuild for the new transform; not counted
+                    // against health: the layout moved, the display did not fail.
+                    if scrap::wayland::display::wayland_snapshot_generation() != self.snapshot_gen {
+                        self.shared.slot.lock().unwrap().recycle(buf);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("drm: display {} layout changed; rebuilding", self.display),
+                        ));
                     }
-                    let (sw, sh) = self.session_size.unwrap_or_default();
-                    let what = if self.got_frame {
-                        "changed geometry mid-session"
-                    } else {
-                        "never matched its advertised geometry"
-                    };
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!(
-                            "drm: display {} {what} ({sw}x{sh} -> {fw}x{fh}); rebuilding",
-                            self.display
-                        ),
-                    ));
-                }
-                // The producer grabs on a timer, so a still screen arrives as the same bytes every
-                // tick. `cur` still holds the previous frame; the same bytes in another format are
-                // another picture.
-                let repeat = if t == 0 {
-                    let repeat = fmt == self.cur_fmt && buf == self.cur;
-                    let previous = std::mem::replace(&mut self.cur, buf);
-                    self.shared.slot.lock().unwrap().recycle(previous);
-                    repeat
-                } else if !matches!(fmt, Pixfmt::BGRA | Pixfmt::RGBA) {
-                    // Unreachable with today's producers (the convert path emits 4-byte pixels
-                    // and the CPU path hardcodes BGRA); kept so a future non-4-byte producer
-                    // fails the session instead of shearing the image.
-                    self.shared.slot.lock().unwrap().recycle(buf);
-                    if !self.got_frame {
-                        self.note_session_without_frame();
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!(
-                            "drm: display {} delivered {fmt:?} on a rotated output; rebuilding",
-                            self.display
-                        ),
-                    ));
-                } else {
-                    unrotate_bgra(&buf, w, h, t, &mut self.spare);
-                    let repeat = fmt == self.cur_fmt && self.spare == self.cur;
-                    std::mem::swap(&mut self.cur, &mut self.spare);
-                    self.shared.slot.lock().unwrap().recycle(buf);
-                    repeat
-                };
-                self.cur_w = fw;
-                self.cur_h = fh;
-                self.cur_fmt = fmt;
-                if !self.got_frame {
-                    // Clear ONLY the streak: `rapid_builds` is for a display that delivers a first
-                    // frame then fails, and `prefer_cpu` is written on the recv thread.
-                    self.got_frame = true;
-                    if let Some(key) = &self.connector {
-                        if let Some(h) = DRM_DISPLAY_HEALTH.lock().unwrap().get_mut(key) {
-                            h.zero_frame_streak = 0;
-                            h.demotes = 0;
-                            h.since = Instant::now();
-                            h.fallback_rejected = false;
+                    // The angle this frame still has to be turned by: the output transform, unless
+                    // the plane rotated the scanout itself (per frame, since only the producer can
+                    // see the plane). Frames arrive in scanout orientation, the session was
+                    // sized rotated, so the guard compares rotated dims: a plane that rotated 90 in
+                    // hardware hands over a portrait scanout and `t` is 0, a plane that did not hands
+                    // over the landscape mode and `t` is 90; both land on the session size.
+                    // convert_to_yuv only refuses a LARGER source (a smaller one leaves stale edges);
+                    // first frame: CRTC mode vs scanout fb.
+                    let t = frame_transform(self.transform, plane_rotation, self.primary_rotation);
+                    let (fw, fh) = rotated_dims(t, w, h);
+                    if self.session_size.is_some_and(|(sw, sh)| (fw, fh) != (sw, sh)) {
+                        self.shared.slot.lock().unwrap().recycle(buf);
+                        if !self.got_frame {
+                            self.note_session_without_frame();
                         }
+                        let (sw, sh) = self.session_size.unwrap_or_default();
+                        let what = if self.got_frame {
+                            "changed geometry mid-session"
+                        } else {
+                            "never matched its advertised geometry"
+                        };
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!(
+                                "drm: display {} {what} ({sw}x{sh} -> {fw}x{fh}); rebuilding",
+                                self.display
+                            ),
+                        ));
                     }
+                    // The producer grabs on a timer, so a still screen arrives as the same bytes every
+                    // tick. `cur` still holds the previous frame; the same bytes in another format are
+                    // another picture.
+                    let repeat = if t == 0 {
+                        let repeat = fmt == self.cur_fmt && buf == self.cur;
+                        let previous = std::mem::replace(&mut self.cur, buf);
+                        self.shared.slot.lock().unwrap().recycle(previous);
+                        repeat
+                    } else if !matches!(fmt, Pixfmt::BGRA | Pixfmt::RGBA) {
+                        // Unreachable with today's producers (the convert path emits 4-byte pixels
+                        // and the CPU path hardcodes BGRA); kept so a future non-4-byte producer
+                        // fails the session instead of shearing the image.
+                        self.shared.slot.lock().unwrap().recycle(buf);
+                        if !self.got_frame {
+                            self.note_session_without_frame();
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!(
+                                "drm: display {} delivered {fmt:?} on a rotated output; rebuilding",
+                                self.display
+                            ),
+                        ));
+                    } else {
+                        unrotate_bgra(&buf, w, h, t, &mut self.spare);
+                        let repeat = fmt == self.cur_fmt && self.spare == self.cur;
+                        std::mem::swap(&mut self.cur, &mut self.spare);
+                        self.shared.slot.lock().unwrap().recycle(buf);
+                        repeat
+                    };
+                    self.cur_w = fw;
+                    self.cur_h = fh;
+                    self.cur_fmt = fmt;
+                    self.mark_got_frame();
+                    repeat
                 }
-                repeat
-            } else {
-                let err = slot
-                    .ended
-                    .clone()
-                    .unwrap_or_else(|| "drm stream ended".to_owned());
-                if !self.got_frame {
-                    self.note_session_without_frame();
+                Some(SlotFrame::DmaBuf {
+                    plane_rotation,
+                    frame,
+                }) => {
+                    drop(slot);
+                    drop(waited);
+                    if !self.shared.dmabuf_passthrough.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    if scrap::wayland::display::wayland_snapshot_generation() != self.snapshot_gen {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("drm: display {} layout changed; rebuilding", self.display),
+                        ));
+                    }
+                    let t = frame_transform(self.transform, plane_rotation, self.primary_rotation);
+                    let (fw, fh) = rotated_dims(t, frame.width as usize, frame.height as usize);
+                    if self.session_size.is_some_and(|(sw, sh)| (fw, fh) != (sw, sh)) {
+                        if !self.got_frame {
+                            self.note_session_without_frame();
+                        }
+                        let (sw, sh) = self.session_size.unwrap_or_default();
+                        let what = if self.got_frame {
+                            "changed geometry mid-session"
+                        } else {
+                            "never matched its advertised geometry"
+                        };
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!(
+                                "drm: display {} {what} ({sw}x{sh} -> {fw}x{fh}); rebuilding",
+                                self.display
+                            ),
+                        ));
+                    }
+                    if t != 0 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    self.cur.clear();
+                    self.cur_w = fw;
+                    self.cur_h = fh;
+                    self.mark_got_frame();
+                    self.repeats = 0;
+                    self.returned_at = Instant::now();
+                    return Ok(Frame::DmaBuf(frame));
                 }
-                return Err(io::Error::new(io::ErrorKind::Other, err));
+                None => {
+                    let err = slot
+                        .ended
+                        .clone()
+                        .unwrap_or_else(|| "drm stream ended".to_owned());
+                    if !self.got_frame {
+                        self.note_session_without_frame();
+                    }
+                    return Err(io::Error::new(io::ErrorKind::Other, err));
+                }
             }
         };
         if repeat && (self.returned_at.elapsed() < REPEAT_EVERY || self.repeats >= MAX_REPEATS) {
@@ -752,6 +849,17 @@ impl TraitCapturer for IpcDrmCapturer {
             self.cur_h,
         )))
     }
+}
+
+fn is_dmabuf_passthrough_fourcc(fourcc: u32) -> bool {
+    matches!(
+        fourcc,
+        0x3432_5258 // XR24
+            | 0x3432_5241 // AR24
+            | 0x3432_4258 // XB24
+            | 0x3432_4241 // AB24
+            | 0x3231_564E // NV12
+    )
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -819,6 +927,7 @@ async fn recv_thread(
     let bound_to = displays
         .get(wire_idx)
         .map(|d| (d.device.clone(), d.crtc_id));
+    let primary_rotation = displays.get(wire_idx).and_then(|d| d.primary_rotation);
     let our_key = displays.get(wire_idx).map(connector_key);
     let render_node = displays
         .get(wire_idx)
@@ -886,7 +995,7 @@ async fn recv_thread(
                 }
             }
         }
-        let (msg, recv_fd) = match conn.recv_msg_timeout2(200).await {
+        let (msg, mut recv_fd) = match conn.recv_msg_timeout2(200).await {
             None => continue, // timeout: re-check stop at the loop top
             Some(Ok(pair)) => pair,
             Some(Err(err)) => break format!("recv: {err}"),
@@ -905,6 +1014,55 @@ async fn recv_thread(
                         display,
                         cursor_epoch,
                     );
+                }
+                let wl_transform = shared
+                    .cursor_transform
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let rot = if wl_transform == TRANSFORM_PENDING {
+                    -1
+                } else {
+                    frame_transform(wl_transform, desc.plane_rotation, primary_rotation)
+                };
+                let passthrough_planes = if desc.num_planes == 0 {
+                    1
+                } else {
+                    desc.num_planes
+                };
+                let can_passthrough = shared.dmabuf_passthrough.load(Ordering::Acquire)
+                    && desc.packet.is_empty()
+                    && desc.has_fd
+                    && recv_fd.len() == 1
+                    && rot == 0
+                    && desc.hdr_eotf == 0
+                    && desc.width > 0
+                    && desc.height > 0
+                    && desc.pitches[0] > 0
+                    && (1..=4).contains(&passthrough_planes)
+                    && (desc.format != 0x3231_564E || passthrough_planes >= 2)
+                    && is_dmabuf_passthrough_fourcc(desc.format);
+                if can_passthrough {
+                    let fd = recv_fd.remove(0);
+                    let dmabuf = scrap::DmaBufFrame {
+                        fd,
+                        width: desc.width,
+                        height: desc.height,
+                        format: desc.format,
+                        modifier: desc.modifier,
+                        num_planes: passthrough_planes,
+                        offsets: desc.offsets,
+                        pitches: desc.pitches,
+                    };
+                    let mut slot = shared.slot.lock().unwrap();
+                    slot.publish_dmabuf(desc.plane_rotation, dmabuf);
+                    shared.cv.notify_one();
+                    drop(slot);
+                    if let Err(err) = conn
+                        .send_frame_ack(shared.demand_fps.load(Ordering::Relaxed))
+                        .await
+                    {
+                        break format!("frame ack: {err}");
+                    }
+                    continue;
                 }
                 let conv = match converter.as_mut() {
                     Some(c) => c,
@@ -2571,6 +2729,7 @@ mod drm_capturer_tests {
                 cal_context: Mutex::new(None),
                 demand_fps: std::sync::atomic::AtomicU8::new(0),
                 pace: Mutex::new(EncoderPace::default()),
+                dmabuf_passthrough: AtomicBool::new(false),
             }),
             stop: Arc::new(AtomicBool::new(false)),
             display: 0,
@@ -3029,6 +3188,79 @@ mod drm_capturer_tests {
         let mut slot = c.shared.slot.lock().unwrap();
         slot.publish(w, h, Pixfmt::BGRA, plane_rotation, buf);
         c.shared.cv.notify_one();
+    }
+
+    #[test]
+    fn dmabuf_passthrough_delivers_frame_and_checks_geometry() {
+        let mut c = capturer_named(Some((1280, 720)), Some("test:dmabuf-passthrough"));
+        assert!(!c.shared.dmabuf_passthrough.load(Ordering::Acquire));
+        c.set_dmabuf_passthrough(true);
+        assert!(c.shared.dmabuf_passthrough.load(Ordering::Acquire));
+
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let dmabuf = scrap::DmaBufFrame {
+            fd: std::os::unix::io::OwnedFd::from(file),
+            width: 1280,
+            height: 720,
+            format: 0x3432_5258,
+            modifier: 0,
+            num_planes: 1,
+            offsets: [0; 4],
+            pitches: [1280 * 4, 0, 0, 0],
+        };
+        c.shared.slot.lock().unwrap().publish_dmabuf(Some(PLANE_ROTATE_0), dmabuf);
+        c.shared.cv.notify_one();
+
+        match c.frame(Duration::from_millis(50)) {
+            Ok(Frame::DmaBuf(f)) => {
+                assert_eq!((f.width, f.height, f.num_planes), (1280, 720, 1));
+            }
+            Ok(_) => panic!("expected Frame::DmaBuf"),
+            Err(e) => panic!("expected Frame::DmaBuf, got {e}"),
+        }
+
+        // Geometry mismatch on DMA-BUF frame still ends the session cleanly.
+        let file2 = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let wrong_size = scrap::DmaBufFrame {
+            fd: std::os::unix::io::OwnedFd::from(file2),
+            width: 640,
+            height: 360,
+            format: 0x3432_5258,
+            modifier: 0,
+            num_planes: 1,
+            offsets: [0; 4],
+            pitches: [640 * 4, 0, 0, 0],
+        };
+        c.shared.slot.lock().unwrap().publish_dmabuf(Some(PLANE_ROTATE_0), wrong_size);
+        c.shared.cv.notify_one();
+        let err = match c.frame(Duration::from_millis(50)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected geometry error for mismatched DMA-BUF dimensions"),
+        };
+        assert!(err.to_string().contains("changed geometry mid-session"), "{err}");
+
+        c.set_dmabuf_passthrough(false);
+        assert!(!c.shared.dmabuf_passthrough.load(Ordering::Acquire));
+
+        // A stale DMA-BUF frame already buffered in the slot after disabling passthrough
+        // must be dropped and return WouldBlock so the caller waits for CPU frames.
+        let file3 = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let stale = scrap::DmaBufFrame {
+            fd: std::os::unix::io::OwnedFd::from(file3),
+            width: 1280,
+            height: 720,
+            format: 0x3432_5258,
+            modifier: 0,
+            num_planes: 1,
+            offsets: [0; 4],
+            pitches: [1280 * 4, 0, 0, 0],
+        };
+        c.shared.slot.lock().unwrap().publish_dmabuf(Some(PLANE_ROTATE_0), stale);
+        c.shared.cv.notify_one();
+        assert!(matches!(
+            c.frame(Duration::from_millis(50)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]
