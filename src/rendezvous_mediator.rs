@@ -48,6 +48,7 @@ fn connection_meta(
     ConnectionMeta {
         control_permissions,
         controlled_context,
+        from_relay: false,
     }
 }
 

@@ -1216,7 +1216,7 @@ pub fn has_vram() -> bool {
 
 #[cfg(feature = "flutter")]
 #[inline]
-pub fn supported_hwdecodings() -> (bool, bool) {
+pub fn supported_hwdecodings() -> (bool, bool, bool) {
     let decoding =
         scrap::codec::Decoder::supported_decodings(None, use_texture_render(), None, &vec![]);
     #[allow(unused_mut)]
@@ -1232,7 +1232,11 @@ pub fn supported_hwdecodings() -> (bool, bool) {
             h265 = true;
         }
     }
-    (h264, h265)
+    #[cfg(feature = "pyrowave")]
+    let pyrowave = scrap::pyrowave::is_available();
+    #[cfg(not(feature = "pyrowave"))]
+    let pyrowave = false;
+    (h264, h265, pyrowave)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

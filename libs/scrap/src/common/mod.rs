@@ -44,6 +44,10 @@ pub mod convert;
 pub mod hwcodec;
 #[cfg(feature = "mediacodec")]
 pub mod mediacodec;
+#[cfg(feature = "pyrowave")]
+pub mod pyrowave;
+#[cfg(feature = "pyrowave")]
+pub mod pyrowave_dl;
 pub mod vpxcodec;
 #[cfg(feature = "vram")]
 pub mod vram;
@@ -295,6 +299,7 @@ pub enum CodecName {
     H265RAM(String),
     H264VRAM,
     H265VRAM,
+    PyroWave,
 }
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -304,6 +309,7 @@ pub enum CodecFormat {
     AV1,
     H264,
     H265,
+    PyroWave,
     Unknown,
 }
 
@@ -315,6 +321,7 @@ impl From<&VideoFrame> for CodecFormat {
             Some(video_frame::Union::Av1s(_)) => CodecFormat::AV1,
             Some(video_frame::Union::H264s(_)) => CodecFormat::H264,
             Some(video_frame::Union::H265s(_)) => CodecFormat::H265,
+            Some(video_frame::Union::Pyrowaves(_)) => CodecFormat::PyroWave,
             _ => CodecFormat::Unknown,
         }
     }
@@ -328,6 +335,7 @@ impl From<&video_frame::Union> for CodecFormat {
             video_frame::Union::Av1s(_) => CodecFormat::AV1,
             video_frame::Union::H264s(_) => CodecFormat::H264,
             video_frame::Union::H265s(_) => CodecFormat::H265,
+            video_frame::Union::Pyrowaves(_) => CodecFormat::PyroWave,
             _ => CodecFormat::Unknown,
         }
     }
@@ -341,6 +349,7 @@ impl From<&CodecName> for CodecFormat {
             CodecName::AV1 => Self::AV1,
             CodecName::H264RAM(_) | CodecName::H264VRAM => Self::H264,
             CodecName::H265RAM(_) | CodecName::H265VRAM => Self::H265,
+            CodecName::PyroWave => Self::PyroWave,
         }
     }
 }
@@ -353,6 +362,7 @@ impl ToString for CodecFormat {
             CodecFormat::AV1 => "AV1".into(),
             CodecFormat::H264 => "H264".into(),
             CodecFormat::H265 => "H265".into(),
+            CodecFormat::PyroWave => "PyroWave".into(),
             CodecFormat::Unknown => "Unknown".into(),
         }
     }

@@ -55,6 +55,7 @@ const kShortcutActionCodecVp9 = 'codec_vp9';
 const kShortcutActionCodecAv1 = 'codec_av1';
 const kShortcutActionCodecH264 = 'codec_h264';
 const kShortcutActionCodecH265 = 'codec_h265';
+const kShortcutActionCodecPyroWave = 'codec_pyrowave';
 // Plug out every virtual display in one shot — toolbar exposes this in
 // both IDD modes (RustDesk and Amyuni). Per-index virtual-display toggles
 // (RustDesk IDD's 4 checkboxes) and the +/- count buttons (Amyuni-only)

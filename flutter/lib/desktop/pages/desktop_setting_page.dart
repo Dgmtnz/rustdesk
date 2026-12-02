@@ -2198,6 +2198,7 @@ class _DisplayState extends State<_Display> {
       final Map codecsJson = jsonDecode(bind.mainSupportedHwdecodings());
       final h264 = codecsJson['h264'] ?? false;
       final h265 = codecsJson['h265'] ?? false;
+      final pyrowave = codecsJson['pyrowave'] == true;
       if (h264) {
         hwRadios.add(_Radio(context,
             value: 'h264',
@@ -2210,6 +2211,13 @@ class _DisplayState extends State<_Display> {
             value: 'h265',
             groupValue: groupValue,
             label: 'H265',
+            onChanged: isOptFixed ? null : onChanged));
+      }
+      if (pyrowave) {
+        hwRadios.add(_Radio(context,
+            value: 'pyrowave',
+            groupValue: groupValue,
+            label: 'PyroWave',
             onChanged: isOptFixed ? null : onChanged));
       }
     } catch (e) {

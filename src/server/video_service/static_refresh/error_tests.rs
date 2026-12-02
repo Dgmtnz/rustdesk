@@ -488,6 +488,7 @@ fn repeat_error_limits_are_codec_specific() {
         (CodecFormat::VP8, 100),
         (CodecFormat::VP9, 100),
         (CodecFormat::AV1, 0),
+        (CodecFormat::PyroWave, 0),
         (CodecFormat::H264, 3),
         (CodecFormat::H265, 3),
     ] {

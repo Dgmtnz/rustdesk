@@ -1258,13 +1258,15 @@ class __DisplayPageState extends State<_DisplayPage> {
     final Map codecsJson = jsonDecode(bind.mainSupportedHwdecodings());
     final h264 = codecsJson['h264'] ?? false;
     final h265 = codecsJson['h265'] ?? false;
+    final pyrowave = codecsJson['pyrowave'] == true;
     var codecList = [
       _RadioEntry('Auto', 'auto'),
       _RadioEntry('VP8', 'vp8'),
       _RadioEntry('VP9', 'vp9'),
       _RadioEntry('AV1', 'av1'),
       if (h264) _RadioEntry('H264', 'h264'),
-      if (h265) _RadioEntry('H265', 'h265')
+      if (h265) _RadioEntry('H265', 'h265'),
+      if (pyrowave) _RadioEntry('PyroWave', 'pyrowave'),
     ];
     RxBool showCustomImageQuality = false.obs;
     return Scaffold(

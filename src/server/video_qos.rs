@@ -755,9 +755,17 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        // Limit per-interval bitrate increase: +150 kbps for normal streams, 10% for high-bitrate (>= 10 Mbps).
+        let ratio_increase_cap = if current_bitrate > 0 {
+            let step_kbps = if current_bitrate >= 10_000 {
+                (current_bitrate / 10).max(150)
+            } else {
+                150
+            };
+            Some(
+                current_bitrate.saturating_add(step_kbps) as f32 * current_ratio
+                    / current_bitrate as f32,
+            )
         } else {
             None
         };
@@ -785,12 +793,12 @@ impl VideoQoS {
         }
 
         // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
+        if let Some(ratio_increase_cap) = ratio_increase_cap {
+            if v > ratio_increase_cap
+                && ratio_increase_cap > current_ratio
                 && current_ratio >= BR_SPEED
             {
-                v = ratio_add_150kbps;
+                v = ratio_increase_cap;
             }
         }
 
@@ -967,6 +975,41 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn ratio_recovery_scales_above_ten_mbps() {
+        let setup = |bitrate_kbps: u32| {
+            let mut qos = stable_qos();
+            qos.new_display("test".to_owned());
+            qos.set_support_changing_quality("test", true);
+            qos.users.get_mut(&1).unwrap().quality = Some((1, Quality::Best));
+            qos.ratio = 0.6;
+            qos.store_bitrate(bitrate_kbps);
+            qos
+        };
+
+        // Normal bitrate (< 10 Mbps) preserves the exact +150 kbps per-interval cap.
+        let mut normal = setup(5_000);
+        normal.adjust_ratio(true);
+        let expected_normal = (5_000 + 150) as f32 * 0.6 / 5_000.0;
+        assert!(
+            (normal.ratio - expected_normal).abs() < 1e-6,
+            "expected {}, got {}",
+            expected_normal,
+            normal.ratio
+        );
+
+        // High bitrate (>= 10 Mbps) recovers proportionally at 10% per interval.
+        let mut high = setup(100_000);
+        high.adjust_ratio(true);
+        let expected_high = (100_000 + 10_000) as f32 * 0.6 / 100_000.0;
+        assert!(
+            (high.ratio - expected_high).abs() < 1e-6,
+            "expected {}, got {}",
+            expected_high,
+            high.ratio
+        );
     }
 
     mod adaptation;

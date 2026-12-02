@@ -430,6 +430,7 @@ pub struct Connection {
     #[cfg(windows)]
     portable: PortableState,
     from_switch: bool,
+    from_relay: bool,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -541,6 +542,7 @@ impl Connection {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
+            from_relay,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -638,6 +640,7 @@ impl Connection {
             #[cfg(windows)]
             portable: Default::default(),
             from_switch: false,
+            from_relay,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -1215,7 +1218,7 @@ impl Connection {
                         }
                     }
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
-                    #[cfg(feature = "hwcodec")]
+                    #[cfg(any(feature = "hwcodec", feature = "pyrowave"))]
                     conn.update_supported_encoding();
                 }
                 _ = test_delay_timer.tick() => {
@@ -2154,7 +2157,8 @@ impl Connection {
         if self.file_transfer.is_some() || self.terminal {
             res.set_peer_info(pi);
         } else if self.view_camera {
-            let supported_encoding = scrap::codec::Encoder::supported_encoding();
+            let mut supported_encoding = scrap::codec::Encoder::supported_encoding();
+            self.filter_supported_encoding(&mut supported_encoding);
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
@@ -2195,7 +2199,8 @@ impl Connection {
             res.set_peer_info(pi);
             self.update_codec_on_login();
         } else {
-            let supported_encoding = scrap::codec::Encoder::supported_encoding();
+            let mut supported_encoding = scrap::codec::Encoder::supported_encoding();
+            self.filter_supported_encoding(&mut supported_encoding);
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
@@ -2801,10 +2806,35 @@ impl Connection {
         Self::is_permission_enabled_locally(enable_prefix_option)
     }
 
+    fn allow_pyrowave_on_conn(&self) -> bool {
+        !self.from_relay
+            || std::env::var("RUSTDESK_PYROWAVE_ALLOW_RELAY")
+                .map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    fn filter_supported_encoding(&self, encoding: &mut SupportedEncoding) {
+        if !self.allow_pyrowave_on_conn() {
+            encoding.pyrowave = false;
+            if let Some(i444) = encoding.i444.as_mut() {
+                i444.pyrowave = false;
+            }
+        }
+    }
+
+    fn filter_supported_decoding(&self, decoding: &mut SupportedDecoding) {
+        if !self.allow_pyrowave_on_conn() {
+            decoding.ability_pyrowave = 0;
+            if decoding.prefer == supported_decoding::PreferCodec::PyroWave.into() {
+                decoding.prefer = supported_decoding::PreferCodec::Auto.into();
+            }
+        }
+    }
+
     fn update_codec_on_login(&self) {
         use scrap::codec::{Encoder, EncodingUpdate::*};
         if let Some(o) = self.lr.clone().option.as_ref() {
-            if let Some(q) = o.supported_decoding.clone().take() {
+            if let Some(mut q) = o.supported_decoding.clone().take() {
+                self.filter_supported_decoding(&mut q);
                 Encoder::update(Update(self.inner.id(), q));
             } else {
                 Encoder::update(NewOnlyVP9(self.inner.id()));
@@ -5017,7 +5047,8 @@ impl Connection {
                 .unwrap()
                 .user_custom_fps(self.inner.id(), o.custom_fps as _);
         }
-        if let Some(q) = o.supported_decoding.clone().take() {
+        if let Some(mut q) = o.supported_decoding.clone().take() {
+            self.filter_supported_decoding(&mut q);
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
         }
         if let Ok(q) = o.lock_after_session_end.enum_value() {
@@ -5889,28 +5920,31 @@ impl Connection {
             .map(|t| t.0 = Instant::now());
     }
 
-    #[cfg(feature = "hwcodec")]
+    #[cfg(any(feature = "hwcodec", feature = "pyrowave"))]
     fn update_supported_encoding(&mut self) {
         let Some(last) = &self.last_supported_encoding else {
             return;
         };
-        let usable = scrap::codec::Encoder::usable_encoding();
-        let Some(usable) = usable else {
+        let Some(mut usable) = scrap::codec::Encoder::usable_encoding() else {
             return;
         };
+        self.filter_supported_encoding(&mut usable);
         if usable.vp8 != last.vp8
             || usable.av1 != last.av1
             || usable.h264 != last.h264
             || usable.h265 != last.h265
+            || usable.pyrowave != last.pyrowave
         {
             let mut misc: Misc = Misc::new();
-            let supported_encoding = SupportedEncoding {
+            let mut supported_encoding = SupportedEncoding {
                 vp8: usable.vp8,
                 av1: usable.av1,
                 h264: usable.h264,
                 h265: usable.h265,
+                pyrowave: usable.pyrowave,
                 ..last.clone()
             };
+            self.filter_supported_encoding(&mut supported_encoding);
             log::info!("update supported encoding: {:?}", supported_encoding);
             self.last_supported_encoding = Some(supported_encoding.clone());
             misc.set_supported_encoding(supported_encoding);

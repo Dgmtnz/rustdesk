@@ -129,6 +129,7 @@ const _kToolbarCodecActionIds = <String>[
   kShortcutActionCodecAv1,
   kShortcutActionCodecH264,
   kShortcutActionCodecH265,
+  kShortcutActionCodecPyroWave,
 ];
 
 const _kToolbarCursorActionIds = <String>[
@@ -888,15 +889,16 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     final av1 = codecsJson['av1'] ?? false;
     final h264 = codecsJson['h264'] ?? false;
     final h265 = codecsJson['h265'] ?? false;
+    final pyrowave = codecsJson['pyrowave'] == true;
     codecs.add(vp8);
     codecs.add(av1);
     codecs.add(h264);
     codecs.add(h265);
+    codecs.add(pyrowave);
   } catch (e) {
     debugPrint("Show Codec Preference err=$e");
   }
-  final visible =
-      codecs.length == 4 && (codecs[0] || codecs[1] || codecs[2] || codecs[3]);
+  final visible = codecs.length == 5 && codecs.any((c) => c);
   if (!visible) {
     return _registerRadioMenuShortcuts<String>(ffi, [],
         ownedActionIds: _kToolbarCodecActionIds);
@@ -930,6 +932,8 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     if (codecs[1]) radio('AV1', 'av1', codecs[1], kShortcutActionCodecAv1),
     if (codecs[2]) radio('H264', 'h264', codecs[2], kShortcutActionCodecH264),
     if (codecs[3]) radio('H265', 'h265', codecs[3], kShortcutActionCodecH265),
+    if (codecs[4])
+      radio('PyroWave', 'pyrowave', codecs[4], kShortcutActionCodecPyroWave),
   ], ownedActionIds: _kToolbarCodecActionIds);
 }
 
@@ -1187,7 +1191,9 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   // 444
   final codec_format = ffi.qualityMonitorModel.data.codecFormat;
   if (versionCmp(pi.version, "1.2.4") >= 0 &&
-      (codec_format == "AV1" || codec_format == "VP9")) {
+      (codec_format == "AV1" ||
+          codec_format == "VP9" ||
+          codec_format == "PyroWave")) {
     final option = 'i444';
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);

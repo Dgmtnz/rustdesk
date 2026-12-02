@@ -1092,7 +1092,8 @@ fn setup_encoder(
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
-    let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    let mut encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    encoder.set_fps(VIDEO_QOS.lock().unwrap().fps());
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 
@@ -1109,7 +1110,7 @@ fn get_encoder_config(
         log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
         VRamEncoder::set_not_use(_name, true);
     }
-    #[cfg(feature = "vram")]
+    #[cfg(any(feature = "vram", feature = "pyrowave"))]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
     let keyframe_interval = if record { Some(240) } else { None };
@@ -1162,6 +1163,14 @@ fn get_encoder_config(
             height: c.height as _,
             quality,
             keyframe_interval,
+        }),
+        #[cfg(feature = "pyrowave")]
+        CodecFormat::PyroWave => EncoderCfg::PyroWave(scrap::pyrowave::PyroWaveEncoderConfig {
+            width: c.width,
+            height: c.height,
+            quality,
+            keyframe_interval: None,
+            packet_boundary: None,
         }),
         _ => EncoderCfg::VPX(VpxEncoderConfig {
             width: c.width as _,
@@ -1473,6 +1482,7 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
+    encoder.set_fps(video_qos.fps());
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {

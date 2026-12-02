@@ -49,7 +49,7 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
         (CodecFormat::H264, _) => (90, 60, 60, 30),
         (CodecFormat::H265, _) => (90, 60, 60, 30),
-        (CodecFormat::AV1 | CodecFormat::Unknown, _) => return 0,
+        (CodecFormat::AV1 | CodecFormat::PyroWave | CodecFormat::Unknown, _) => return 0,
     };
     if quality >= BR_BEST {
         best
@@ -195,12 +195,12 @@ impl<'a> StaticRefresh<'a> {
             self.hardware_backend,
         ));
         if !self.source.is_monitor()
-            || self.codec_format == CodecFormat::AV1
+            || matches!(self.codec_format, CodecFormat::AV1 | CodecFormat::PyroWave)
             || !self.source_ready
             || (self.repeat_failures >= MAX_REPEAT_FAILURES
                 && !matches!(
                     self.codec_format,
-                    CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
+                    CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1 | CodecFormat::PyroWave
                 ))
             || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
             || self.repeat_output_counter >= self.repeat_output_limit
@@ -555,6 +555,7 @@ mod tests {
         for (source, codec_format, yuv) in [
             (VideoSource::Camera, CodecFormat::VP9, &[1][..]),
             (VideoSource::Monitor, CodecFormat::AV1, &[1][..]),
+            (VideoSource::Monitor, CodecFormat::PyroWave, &[1][..]),
             (VideoSource::Monitor, CodecFormat::VP9, &[][..]),
         ] {
             let mut refresh = new_refresh(source, codec_format, &sp, &recorder, 0, 1, 1);

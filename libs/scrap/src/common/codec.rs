@@ -9,6 +9,8 @@ use std::{
 use crate::hwcodec::*;
 #[cfg(feature = "mediacodec")]
 use crate::mediacodec::{MediaCodecDecoder, H264_DECODER_SUPPORT, H265_DECODER_SUPPORT};
+#[cfg(feature = "pyrowave")]
+use crate::pyrowave::{self, PyroWaveDecoder, PyroWaveEncoder, PyroWaveEncoderConfig};
 #[cfg(feature = "vram")]
 use crate::vram::*;
 use crate::{
@@ -55,6 +57,8 @@ pub enum EncoderCfg {
     HWRAM(HwRamEncoderConfig),
     #[cfg(feature = "vram")]
     VRAM(VRamEncoderConfig),
+    #[cfg(feature = "pyrowave")]
+    PyroWave(PyroWaveEncoderConfig),
 }
 
 pub trait EncoderApi {
@@ -70,6 +74,8 @@ pub trait EncoderApi {
     fn input_texture(&self) -> bool;
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
+
+    fn set_fps(&mut self, _fps: u32) {}
 
     fn bitrate(&self) -> u32;
 
@@ -104,6 +110,8 @@ pub struct Decoder {
     vp8: Option<VpxDecoder>,
     vp9: Option<VpxDecoder>,
     av1: Option<AomDecoder>,
+    #[cfg(feature = "pyrowave")]
+    pyrowave: Option<PyroWaveDecoder>,
     #[cfg(feature = "hwcodec")]
     h264_ram: Option<HwRamDecoder>,
     #[cfg(feature = "hwcodec")]
@@ -161,6 +169,17 @@ impl Encoder {
                 Err(e) => {
                     log::error!("new vram encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(true, true);
+                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    Err(e)
+                }
+            },
+            #[cfg(feature = "pyrowave")]
+            EncoderCfg::PyroWave(_) => match PyroWaveEncoder::new(config, i444) {
+                Ok(pw) => Ok(Encoder {
+                    codec: Box::new(pw),
+                }),
+                Err(e) => {
+                    log::error!("new pyrowave encoder failed: {e:?}, fallback to VP9");
                     *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
                     Err(e)
                 }
@@ -234,6 +253,12 @@ impl Encoder {
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
         let h265_useable =
             _all_support_h265_decoding && (h265vram_encoding || h265hw_encoding.is_some());
+        let _all_support_pyrowave_decoding =
+            decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_pyrowave > 0);
+        #[cfg(feature = "pyrowave")]
+        let pyrowave_useable = _all_support_pyrowave_decoding && pyrowave::is_available();
+        #[cfg(not(feature = "pyrowave"))]
+        let pyrowave_useable = false;
         let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
         let preferences: Vec<_> = decodings
             .iter()
@@ -243,6 +268,7 @@ impl Encoder {
                     || s.prefer == PreferCodec::AV1.into() && av1_useable
                     || s.prefer == PreferCodec::H264.into() && h264_useable
                     || s.prefer == PreferCodec::H265.into() && h265_useable
+                    || s.prefer == PreferCodec::PyroWave.into() && pyrowave_useable
             })
             .map(|(_, s)| s.prefer)
             .collect();
@@ -251,6 +277,7 @@ impl Encoder {
             av1: av1_useable,
             h264: h264_useable,
             h265: h265_useable,
+            pyrowave: pyrowave_useable,
             ..Default::default()
         });
         // find the most frequent preference
@@ -308,11 +335,18 @@ impl Encoder {
                     auto_codec
                 }
             }
+            PreferCodec::PyroWave => {
+                if pyrowave_useable {
+                    CodecFormat::PyroWave
+                } else {
+                    auto_codec
+                }
+            }
             PreferCodec::Auto => auto_codec,
         };
         if decodings.len() > 0 {
             log::info!(
-                "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
+                "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}, pyrowave={pyrowave_useable}",
             );
             log::info!(
                 "connection count: {}, used preference: {:?}, encoder: {:?}",
@@ -350,6 +384,13 @@ impl Encoder {
         if enable_vram_option(true) {
             encoding.h264 |= VRamEncoder::available(CodecFormat::H264).len() > 0;
             encoding.h265 |= VRamEncoder::available(CodecFormat::H265).len() > 0;
+        }
+        #[cfg(feature = "pyrowave")]
+        if pyrowave::is_available() {
+            encoding.pyrowave = true;
+            if let Some(i444) = encoding.i444.as_mut() {
+                i444.pyrowave = true;
+            }
         }
         encoding
     }
@@ -392,6 +433,8 @@ impl Encoder {
                     return;
                 }
             },
+            #[cfg(feature = "pyrowave")]
+            EncoderCfg::PyroWave(_) => CodecFormat::PyroWave,
         };
         let current = ENCODE_CODEC_FORMAT.lock().unwrap().clone();
         if current != format {
@@ -415,6 +458,8 @@ impl Encoder {
             EncoderCfg::HWRAM(_) => false,
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
+            #[cfg(feature = "pyrowave")]
+            EncoderCfg::PyroWave(_) => decodings.iter().all(|d| d.1.i444.pyrowave),
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
     }
@@ -485,6 +530,13 @@ impl Decoder {
                     0
                 };
         }
+        #[cfg(feature = "pyrowave")]
+        if pyrowave::is_available() {
+            decoding.ability_pyrowave = 1;
+            if let Some(i444) = decoding.i444.as_mut() {
+                i444.pyrowave = true;
+            }
+        }
         for unsupported in mark_unsupported {
             match unsupported {
                 CodecFormat::VP8 => decoding.ability_vp8 = 0,
@@ -492,6 +544,7 @@ impl Decoder {
                 CodecFormat::AV1 => decoding.ability_av1 = 0,
                 CodecFormat::H264 => decoding.ability_h264 = 0,
                 CodecFormat::H265 => decoding.ability_h265 = 0,
+                CodecFormat::PyroWave => decoding.ability_pyrowave = 0,
                 _ => {}
             }
         }
@@ -501,6 +554,8 @@ impl Decoder {
     pub fn new(format: CodecFormat, _luid: Option<i64>) -> Decoder {
         log::info!("try create new decoder, format: {format:?}, _luid: {_luid:?}");
         let (mut vp8, mut vp9, mut av1) = (None, None, None);
+        #[cfg(feature = "pyrowave")]
+        let mut pyrowave = None;
         #[cfg(feature = "hwcodec")]
         let (mut h264_ram, mut h265_ram) = (None, None);
         #[cfg(feature = "vram")]
@@ -587,6 +642,16 @@ impl Decoder {
                     valid = h265_media_codec.is_some();
                 }
             }
+            CodecFormat::PyroWave => {
+                #[cfg(feature = "pyrowave")]
+                {
+                    match PyroWaveDecoder::new() {
+                        Ok(v) => pyrowave = Some(v),
+                        Err(e) => log::error!("create PyroWave decoder failed: {}", e),
+                    }
+                    valid = pyrowave.is_some();
+                }
+            }
             CodecFormat::Unknown => {
                 log::error!("unknown codec format, cannot create decoder");
             }
@@ -600,6 +665,8 @@ impl Decoder {
             vp8,
             vp9,
             av1,
+            #[cfg(feature = "pyrowave")]
+            pyrowave,
             #[cfg(feature = "hwcodec")]
             h264_ram,
             #[cfg(feature = "hwcodec")]
@@ -656,6 +723,14 @@ impl Decoder {
                     Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma)
                 } else {
                     bail!("av1 decoder not available");
+                }
+            }
+            #[cfg(feature = "pyrowave")]
+            video_frame::Union::Pyrowaves(pyrowaves) => {
+                if let Some(decoder) = &mut self.pyrowave {
+                    Decoder::handle_pyrowaves_video_frame(decoder, pyrowaves, rgb, chroma)
+                } else {
+                    bail!("pyrowave decoder not available");
                 }
             }
             #[cfg(any(feature = "hwcodec", feature = "vram"))]
@@ -763,6 +838,21 @@ impl Decoder {
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
+    #[cfg(feature = "pyrowave")]
+    fn handle_pyrowaves_video_frame(
+        decoder: &mut PyroWaveDecoder,
+        pyrowaves: &EncodedVideoFrames,
+        rgb: &mut ImageRgb,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        let decoded = decoder.decode(&pyrowaves.frames, rgb, false)?;
+        if decoded {
+            *chroma = Some(decoder.chroma());
+        }
+        Ok(decoded)
+    }
+
+    // rgb [in/out] fmt and stride must be set in ImageRgb
     #[cfg(feature = "hwcodec")]
     fn handle_hwram_video_frame(
         decoder: &mut HwRamDecoder,
@@ -835,6 +925,8 @@ impl Decoder {
             PreferCodec::H264
         } else if codec == "h265" {
             PreferCodec::H265
+        } else if codec.eq_ignore_ascii_case("pyrowave") {
+            PreferCodec::PyroWave
         } else {
             PreferCodec::Auto
         };

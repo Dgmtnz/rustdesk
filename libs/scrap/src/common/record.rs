@@ -168,6 +168,9 @@ impl Recorder {
                 CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1 => Some(Box::new(
                     WebmRecorder::new(self.ctx.clone(), (*ctx2).clone())?,
                 )),
+                CodecFormat::PyroWave => {
+                    bail!("recording is not supported for PyroWave codec");
+                }
                 #[cfg(feature = "hwcodec")]
                 _ => Some(Box::new(HwRecorder::new(
                     self.ctx.clone(),
@@ -203,6 +206,10 @@ impl Recorder {
         let format = CodecFormat::from(frame);
         if format == CodecFormat::Unknown {
             bail!("unsupported frame type");
+        }
+        if format == CodecFormat::PyroWave {
+            self.check_failed = true;
+            bail!("recording is not supported for PyroWave codec");
         }
         let res = self.check(w, h, format);
         if res.is_err() {
@@ -242,6 +249,9 @@ impl Recorder {
                     self.check_pts(f.pts, f.key, w, h, format)?;
                     self.as_mut().map(|x| x.write_video(f));
                 }
+            }
+            video_frame::Union::Pyrowaves(_) => {
+                bail!("recording is not supported for PyroWave codec");
             }
             _ => bail!("unsupported frame type"),
         }

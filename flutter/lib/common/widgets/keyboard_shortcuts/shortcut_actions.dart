@@ -98,6 +98,7 @@ final List<KeyboardShortcutActionGroup> kKeyboardShortcutActionGroups = [
       KeyboardShortcutActionEntry(kShortcutActionCodecAv1, 'AV1'),
       KeyboardShortcutActionEntry(kShortcutActionCodecH264, 'H264'),
       KeyboardShortcutActionEntry(kShortcutActionCodecH265, 'H265'),
+      KeyboardShortcutActionEntry(kShortcutActionCodecPyroWave, 'PyroWave'),
     ]),
     KeyboardShortcutActionSubgroup('Virtual display', [
       KeyboardShortcutActionEntry(
