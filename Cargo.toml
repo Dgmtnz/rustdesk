@@ -20,6 +20,11 @@ path = "src/naming.rs"
 name = "service"
 path = "src/service.rs"
 
+[[example]]
+name = "pyrowave_bench"
+path = "examples/pyrowave_bench.rs"
+required-features = ["pyrowave-udp"]
+
 [features]
 inline = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]
