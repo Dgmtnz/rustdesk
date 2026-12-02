@@ -82,6 +82,8 @@ pub trait EncoderApi {
 
     fn set_fps(&mut self, _fps: u32) {}
 
+    fn set_packet_boundary(&mut self, _boundary: usize) {}
+
     fn bitrate(&self) -> u32;
 
     fn support_changing_quality(&self) -> bool;
@@ -704,10 +706,24 @@ impl Decoder {
         &mut self,
         frame: &video_frame::Union,
         rgb: &mut ImageRgb,
+        texture: &mut ImageTexture,
+        pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        self.handle_video_frame_with_partial(frame, rgb, texture, pixelbuffer, chroma, false)
+    }
+
+    // rgb [in/out] fmt and stride must be set in ImageRgb
+    pub fn handle_video_frame_with_partial(
+        &mut self,
+        frame: &video_frame::Union,
+        rgb: &mut ImageRgb,
         _texture: &mut ImageTexture,
         _pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
+        allow_partial: bool,
     ) -> ResultType<bool> {
+        let _ = allow_partial;
         match frame {
             video_frame::Union::Vp8s(vp8s) => {
                 if let Some(vp8) = &mut self.vp8 {
@@ -733,7 +749,13 @@ impl Decoder {
             #[cfg(feature = "pyrowave")]
             video_frame::Union::Pyrowaves(pyrowaves) => {
                 if let Some(decoder) = &mut self.pyrowave {
-                    Decoder::handle_pyrowaves_video_frame(decoder, pyrowaves, rgb, chroma)
+                    Decoder::handle_pyrowaves_video_frame(
+                        decoder,
+                        pyrowaves,
+                        rgb,
+                        chroma,
+                        allow_partial,
+                    )
                 } else {
                     bail!("pyrowave decoder not available");
                 }
@@ -849,8 +871,9 @@ impl Decoder {
         pyrowaves: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
+        allow_partial: bool,
     ) -> ResultType<bool> {
-        let decoded = decoder.decode(&pyrowaves.frames, rgb, false)?;
+        let decoded = decoder.decode(&pyrowaves.frames, rgb, allow_partial)?;
         if decoded {
             *chroma = Some(decoder.chroma());
         }

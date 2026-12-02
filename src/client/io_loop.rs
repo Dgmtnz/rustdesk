@@ -71,6 +71,46 @@ use std::{
     },
 };
 
+#[cfg(feature = "pyrowave-udp")]
+type PyroWaveUdpClientSlot = Option<crate::pyrowave_udp::PyroWaveUdpClient>;
+#[cfg(not(feature = "pyrowave-udp"))]
+type PyroWaveUdpClientSlot = ();
+
+#[cfg(feature = "pyrowave-udp")]
+async fn recv_pyrowave_udp_client(
+    udp: &PyroWaveUdpClientSlot,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, std::net::SocketAddr)> {
+    match udp {
+        Some(client) => client.socket().recv_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(feature = "pyrowave-udp"))]
+async fn recv_pyrowave_udp_client(
+    _udp: &PyroWaveUdpClientSlot,
+    _buf: &mut (),
+) -> std::io::Result<(usize, std::net::SocketAddr)> {
+    std::future::pending().await
+}
+
+#[cfg(feature = "pyrowave-udp")]
+async fn wait_pyrowave_udp_deadline(udp: &PyroWaveUdpClientSlot) {
+    if let Some(client) = udp {
+        if let Some(deadline) = client.next_deadline() {
+            time::sleep_until(Instant::from_std(deadline)).await;
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+#[cfg(not(feature = "pyrowave-udp"))]
+async fn wait_pyrowave_udp_deadline(_udp: &PyroWaveUdpClientSlot) {
+    std::future::pending().await
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -104,6 +144,11 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    pyrowave_udp: PyroWaveUdpClientSlot,
+    #[cfg(feature = "pyrowave-udp")]
+    pyrowave_udp_attempted: bool,
+    #[cfg(feature = "pyrowave-udp")]
+    direct: bool,
 }
 
 #[derive(Default)]
@@ -158,6 +203,14 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(feature = "pyrowave-udp")]
+            pyrowave_udp: None,
+            #[cfg(not(feature = "pyrowave-udp"))]
+            pyrowave_udp: (),
+            #[cfg(feature = "pyrowave-udp")]
+            pyrowave_udp_attempted: false,
+            #[cfg(feature = "pyrowave-udp")]
+            direct: false,
         }
     }
 
@@ -290,6 +343,17 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
 
+                #[cfg(feature = "pyrowave-udp")]
+                {
+                    self.direct = direct;
+                    self.pyrowave_udp = None;
+                    self.pyrowave_udp_attempted = false;
+                }
+                #[cfg(feature = "pyrowave-udp")]
+                let mut udp_buf = [0u8; crate::pyrowave_udp::MAX_DATAGRAM_BUF];
+                #[cfg(not(feature = "pyrowave-udp"))]
+                let mut udp_buf = ();
+
                 loop {
                     tokio::select! {
                         res = peer.next() => {
@@ -333,6 +397,52 @@ impl<T: InvokeUiSession> Remote<T> {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
+                        _udp_res = recv_pyrowave_udp_client(&self.pyrowave_udp, &mut udp_buf) => {
+                            #[cfg(feature = "pyrowave-udp")]
+                            match _udp_res {
+                                Ok((n, src)) => {
+                                    let (accepted, assembled) = match self.pyrowave_udp.as_mut() {
+                                        Some(udp) => {
+                                            let prev_rx = udp.stats().packets_received;
+                                            let frame = udp.on_datagram(
+                                                &udp_buf[..n],
+                                                src,
+                                                std::time::Instant::now(),
+                                            );
+                                            (udp.stats().packets_received > prev_rx, frame)
+                                        }
+                                        None => (false, None),
+                                    };
+                                    if accepted {
+                                        last_recv_time = Instant::now();
+                                        if !received {
+                                            received = true;
+                                            self.handler.update_received(true);
+                                        }
+                                        self.data_count.fetch_add(n, Ordering::Relaxed);
+                                    }
+                                    if let Some(frame) = assembled {
+                                        self.dispatch_udp_video_frame(frame, &mut peer).await;
+                                    }
+                                }
+                                Err(err) => {
+                                    log::debug!("PyroWave UDP client recv_from error: {err}");
+                                }
+                            }
+                        }
+                        _ = wait_pyrowave_udp_deadline(&self.pyrowave_udp) => {
+                            #[cfg(feature = "pyrowave-udp")]
+                            {
+                                let expired = self
+                                    .pyrowave_udp
+                                    .as_mut()
+                                    .map(|udp| udp.flush_expired(std::time::Instant::now()))
+                                    .unwrap_or_default();
+                                for frame in expired {
+                                    self.dispatch_udp_video_frame(frame, &mut peer).await;
+                                }
+                            }
+                        }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
@@ -349,6 +459,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            #[cfg(feature = "pyrowave-udp")]
+                            if let Some(udp) = self.pyrowave_udp.as_mut() {
+                                udp.send_keepalive_if_due(std::time::Instant::now()).await;
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -426,6 +540,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
+                #[cfg(feature = "pyrowave-udp")]
+                {
+                    self.pyrowave_udp = None;
+                }
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
@@ -1823,6 +1941,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        #[cfg(feature = "pyrowave-udp")]
+                        self.try_init_pyrowave_udp(peer).await;
                     }
                     _ => {}
                 },
@@ -2471,7 +2591,36 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::SupportedEncoding(e)) => {
                         log::info!("update supported encoding:{:?}", e);
+                        #[cfg(feature = "pyrowave-udp")]
+                        let peer_pyrowave = e.pyrowave;
                         self.handler.lc.write().unwrap().supported_encoding = e;
+                        #[cfg(feature = "pyrowave-udp")]
+                        if self.is_connected && peer_pyrowave {
+                            self.try_init_pyrowave_udp(peer).await;
+                        }
+                    }
+                    #[cfg(feature = "pyrowave-udp")]
+                    Some(misc::Union::PyrowaveUdp(cfg)) => {
+                        if let Some(udp) = self.pyrowave_udp.as_mut() {
+                            match udp.on_server_config(&cfg).await {
+                                Ok(Some(addr)) => {
+                                    log::info!(
+                                        "PyroWave UDP handshake PING sent to {} (mtu={}, allow_partial={})",
+                                        addr,
+                                        cfg.mtu,
+                                        cfg.allow_partial_frame,
+                                    );
+                                }
+                                Ok(None) => {
+                                    log::warn!(
+                                        "PyroWave UDP server reply had no usable target address"
+                                    );
+                                }
+                                Err(err) => {
+                                    log::warn!("PyroWave UDP server config rejected: {err:#}");
+                                }
+                            }
+                        }
                     }
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
@@ -2885,6 +3034,80 @@ impl<T: InvokeUiSession> Remote<T> {
                     allow_err!(_peer.send(&msg).await);
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "pyrowave-udp")]
+    async fn try_init_pyrowave_udp(&mut self, peer: &mut Stream) {
+        if self.pyrowave_udp_attempted
+            || self.pyrowave_udp.is_some()
+            || !self.handler.is_default()
+        {
+            return;
+        }
+        if !self.direct && !crate::pyrowave_udp::env_allow_relay() {
+            return;
+        }
+        let peer_supports_pyrowave = self
+            .handler
+            .lc
+            .read()
+            .unwrap()
+            .supported_encoding
+            .pyrowave;
+        if !peer_supports_pyrowave || !scrap::pyrowave::is_available() {
+            return;
+        }
+        self.pyrowave_udp_attempted = true;
+        let ipv6 = peer.webrtc_remote_ipv6().await.unwrap_or(false)
+            || hbb_common::try_into_v4(peer.local_addr()).is_ipv6();
+        let peer_ip = crate::pyrowave_udp::resolve_peer_ip(&self.handler.get_id(), ipv6).await;
+        match crate::pyrowave_udp::PyroWaveUdpClient::new(ipv6, peer_ip).await {
+            Ok((client, cfg)) => {
+                log::info!(
+                    "PyroWave UDP client bound on port {} (mtu={}, allow_partial={})",
+                    cfg.udp_port,
+                    cfg.mtu,
+                    cfg.allow_partial_frame,
+                );
+                self.pyrowave_udp = Some(client);
+                let mut misc = Misc::new();
+                misc.set_pyrowave_udp(cfg);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                allow_err!(peer.send(&msg).await);
+            }
+            Err(err) => {
+                log::warn!("failed to initialize PyroWave UDP client: {err:#}");
+            }
+        }
+    }
+
+    #[cfg(feature = "pyrowave-udp")]
+    async fn dispatch_udp_video_frame(
+        &mut self,
+        assembled: crate::pyrowave_udp::AssembledFrame,
+        peer: &mut Stream,
+    ) {
+        let partial = assembled.partial;
+        let vf = assembled.into_video_frame();
+        if !self.first_frame {
+            self.first_frame = true;
+            self.handler.close_success();
+            self.handler.adapt_size();
+            self.send_toggle_virtual_display_msg(peer).await;
+            self.send_toggle_privacy_mode_msg(peer).await;
+        }
+        self.video_format = CodecFormat::from(&vf);
+        let display = vf.display as usize;
+        if !self.video_threads.contains_key(&display) {
+            self.new_video_thread(display);
+        }
+        if let Some(thread) = self.video_threads.get_mut(&display) {
+            thread
+                .video_sender
+                .send(MediaData::UdpVideoFrame(Box::new(vf), partial))
+                .ok();
         }
     }
 

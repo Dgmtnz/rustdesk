@@ -253,7 +253,11 @@ impl PyroWaveEncoder {
     }
 
     pub fn set_packet_boundary(&mut self, boundary: usize) {
-        self.packet_boundary = Some(boundary.max(MIN_PACKET_BOUNDARY));
+        if boundary == 0 {
+            self.packet_boundary = Self::env_packet_boundary();
+        } else {
+            self.packet_boundary = Some(boundary.max(MIN_PACKET_BOUNDARY));
+        }
     }
 
     pub fn stats(&self) -> PyroWaveEncodeStats {
@@ -752,6 +756,10 @@ impl EncoderApi for PyroWaveEncoder {
         PyroWaveEncoder::set_fps(self, fps);
     }
 
+    fn set_packet_boundary(&mut self, boundary: usize) {
+        PyroWaveEncoder::set_packet_boundary(self, boundary);
+    }
+
     fn bitrate(&self) -> u32 {
         self.bitrate_kbps
     }
@@ -969,30 +977,24 @@ impl PyroWaveDecoder {
         }
 
         let mut saw_sequence_header = false;
-        for frame in data {
-            if let Some(hdr) = parse_sequence_header(&frame.data) {
-                self.ensure_decoder(hdr.width as usize, hdr.height as usize, hdr.is_i444)?;
-                saw_sequence_header = true;
-                break;
-            }
+        if let Some(hdr) = parse_sequence_header(&data[0].data) {
+            self.ensure_decoder(hdr.width as usize, hdr.height as usize, hdr.is_i444)?;
+            saw_sequence_header = true;
         }
 
         if self.decoder.is_null() {
             return Ok(false);
         }
 
-        // On reliable ordered transport (allow_partial == false), reset sequence state when a new
-        // start-of-frame header arrives so an encoder restart reusing sequence numbers never stalls.
-        if !allow_partial && saw_sequence_header {
+        // Reset parser sequence state when a start-of-frame header arrives so an encoder restart
+        // or >=4 consecutive dropped frames cannot stall on 3-bit sequence wraparound.
+        if saw_sequence_header {
             unsafe { (self.lib.decoder_clear)(self.decoder) };
         }
 
         for frame in data {
             if frame.data.is_empty() {
                 continue;
-            }
-            if let Some(hdr) = parse_sequence_header(&frame.data) {
-                self.ensure_decoder(hdr.width as usize, hdr.height as usize, hdr.is_i444)?;
             }
             let res = unsafe {
                 (self.lib.decoder_push_packet)(

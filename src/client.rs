@@ -2685,6 +2685,7 @@ impl VideoHandler {
     }
 
     /// Handle a new video frame.
+    #[allow(dead_code)]
     #[inline]
     pub fn handle_frame(
         &mut self,
@@ -2692,21 +2693,37 @@ impl VideoHandler {
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        self.handle_frame_with_partial(vf, pixelbuffer, chroma, false)
+    }
+
+    /// Handle a new video frame, optionally allowing partial-frame decode (e.g. PyroWave UDP).
+    #[inline]
+    pub fn handle_frame_with_partial(
+        &mut self,
+        vf: VideoFrame,
+        pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+        allow_partial: bool,
+    ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
         match &vf.union {
             Some(frame) => {
-                let res = self.decoder.handle_video_frame(
+                let res = self.decoder.handle_video_frame_with_partial(
                     frame,
                     &mut self.rgb,
                     &mut self.texture,
                     pixelbuffer,
                     chroma,
+                    allow_partial,
                 );
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
+                    self.first_frame = false;
+                } else if allow_partial && res.is_ok() {
+                    // An un-decodable partial UDP frame reflects packet loss, not a broken decoder.
                 } else {
                     if self.fail_counter < usize::MAX {
                         if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
@@ -2720,8 +2737,8 @@ impl VideoHandler {
                             self.fail_counter
                         );
                     }
+                    self.first_frame = false;
                 }
-                self.first_frame = false;
                 if self.record {
                     self.recorder.lock().unwrap().as_mut().map(|r| {
                         let (w, h) = if *pixelbuffer {
@@ -3977,6 +3994,8 @@ impl LoginConfigHandler {
 pub enum MediaData {
     VideoQueue,
     VideoFrame(Box<VideoFrame>),
+    #[cfg(feature = "pyrowave-udp")]
+    UdpVideoFrame(Box<VideoFrame>, bool),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4011,128 +4030,132 @@ pub fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        let mut video_handler: Option<VideoHandler> = None;
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
         loop {
             if let Ok(data) = video_receiver.recv() {
-                match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
-                            MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
-                                *vf
-                            }
-                            MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
-                                        continue;
-                                    }
-                                    vf
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                // unreachable!();
+                let (vf, allow_partial) = match data {
+                    MediaData::VideoFrame(vf) => {
+                        *discard_queue.write().unwrap() = false;
+                        (*vf, false)
+                    }
+                    #[cfg(feature = "pyrowave-udp")]
+                    MediaData::UdpVideoFrame(vf, allow_partial) => {
+                        *discard_queue.write().unwrap() = false;
+                        (*vf, allow_partial)
+                    }
+                    MediaData::VideoQueue => {
+                        if let Some(vf) = video_queue.read().unwrap().pop() {
+                            if discard_queue.read().unwrap().clone() {
                                 continue;
                             }
-                        };
-                        let display = vf.display as usize;
-                        let start = std::time::Instant::now();
-                        let format = CodecFormat::from(&vf);
-                        if video_handler.is_none() {
-                            let mut handler = VideoHandler::new(format, display);
-                            let record_state = session.lc.read().unwrap().record_state;
-                            let record_permission = session.lc.read().unwrap().record_permission;
-                            let id = session.lc.read().unwrap().id.clone();
-                            if record_state && record_permission {
-                                handler.record_screen(true, id, display, is_view_camera);
-                            }
-                            video_handler = Some(handler);
-                        }
-                        if let Some(handler) = video_handler.as_mut() {
-                            let mut pixelbuffer = true;
-                            let mut tmp_chroma = None;
-                            let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
-                                Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
-
-                                    // chroma
-                                    if tmp_chroma.is_some() && last_chroma != tmp_chroma {
-                                        last_chroma = tmp_chroma;
-                                        *chroma.write().unwrap() = tmp_chroma;
-                                    }
-
-                                    // fps calculation
-                                    fps_calculate(
-                                        &mut skip_beginning,
-                                        &fps,
-                                        format_changed,
-                                        start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
-                                    );
-                                }
-                                Err(e) => {
-                                    // This is a simple workaround.
-                                    //
-                                    // I only see the following error:
-                                    // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
-                                    // When switching from all displays to one display, the error occurs.
-                                    // eg:
-                                    // 1. Connect to a device with two displays (A and B).
-                                    // 2. Switch to display A. The error occurs.
-                                    // 3. If the error does not occur. Switch from A to display B. The error occurs.
-                                    //
-                                    // to-do: fix the error
-                                    log::error!("handle video frame error, {}", e);
-                                    session.refresh_video(display as _);
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // check invalid decoders
-                        let mut should_update_supported = false;
-                        if let Some(handler) = video_handler.as_mut() {
-                            if !handler.decoder.valid()
-                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
-                            {
-                                let mut lc = session.lc.write().unwrap();
-                                let format = handler.decoder.format();
-                                if !lc.mark_unsupported.contains(&format) {
-                                    lc.mark_unsupported.push(format);
-                                    should_update_supported = true;
-                                    log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
-                                }
-                            }
-                        }
-                        if should_update_supported {
-                            session.send(Data::Message(
-                                session.lc.read().unwrap().update_supported_decodings(),
-                            ));
+                            (vf, false)
+                        } else {
+                            continue;
                         }
                     }
                     MediaData::Reset => {
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }
+                        continue;
                     }
                     MediaData::RecordScreen(start) => {
                         let id = session.lc.read().unwrap().id.clone();
                         if let Some(handler) = video_handler.as_mut() {
                             handler.record_screen(start, id, display, is_view_camera);
                         }
+                        continue;
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                let display = vf.display as usize;
+                let start = std::time::Instant::now();
+                let format = CodecFormat::from(&vf);
+                if video_handler.is_none() {
+                    let mut handler = VideoHandler::new(format, display);
+                    let record_state = session.lc.read().unwrap().record_state;
+                    let record_permission = session.lc.read().unwrap().record_permission;
+                    let id = session.lc.read().unwrap().id.clone();
+                    if record_state && record_permission {
+                        handler.record_screen(true, id, display, is_view_camera);
+                    }
+                    video_handler = Some(handler);
+                }
+                if let Some(handler) = video_handler.as_mut() {
+                    let mut pixelbuffer = true;
+                    let mut tmp_chroma = None;
+                    let format_changed = handler.decoder.format() != format;
+                    match handler.handle_frame_with_partial(
+                        vf,
+                        &mut pixelbuffer,
+                        &mut tmp_chroma,
+                        allow_partial,
+                    ) {
+                        Ok(true) => {
+                            video_callback(
+                                display,
+                                &mut handler.rgb,
+                                handler.texture.texture,
+                                pixelbuffer,
+                            );
+
+                            // chroma
+                            if tmp_chroma.is_some() && last_chroma != tmp_chroma {
+                                last_chroma = tmp_chroma;
+                                *chroma.write().unwrap() = tmp_chroma;
+                            }
+
+                            // fps calculation
+                            fps_calculate(
+                                &mut skip_beginning,
+                                &fps,
+                                format_changed,
+                                start.elapsed(),
+                                &mut count,
+                                &mut duration,
+                            );
+                        }
+                        Err(e) => {
+                            // This is a simple workaround.
+                            //
+                            // I only see the following error:
+                            // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
+                            // When switching from all displays to one display, the error occurs.
+                            // eg:
+                            // 1. Connect to a device with two displays (A and B).
+                            // 2. Switch to display A. The error occurs.
+                            // 3. If the error does not occur. Switch from A to display B. The error occurs.
+                            //
+                            // to-do: fix the error
+                            log::error!("handle video frame error, {}", e);
+                            session.refresh_video(display as _);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // check invalid decoders
+                let mut should_update_supported = false;
+                if let Some(handler) = video_handler.as_mut() {
+                    if !handler.decoder.valid()
+                        || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
+                    {
+                        let mut lc = session.lc.write().unwrap();
+                        let format = handler.decoder.format();
+                        if !lc.mark_unsupported.contains(&format) {
+                            lc.mark_unsupported.push(format);
+                            should_update_supported = true;
+                            log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
+                        }
+                    }
+                }
+                if should_update_supported {
+                    session.send(Data::Message(
+                        session.lc.read().unwrap().update_supported_decodings(),
+                    ));
                 }
             } else {
                 break;

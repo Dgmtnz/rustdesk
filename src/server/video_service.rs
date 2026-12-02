@@ -1155,6 +1155,8 @@ fn setup_encoder(
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let mut encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
     encoder.set_fps(VIDEO_QOS.lock().unwrap().fps());
+    #[cfg(feature = "pyrowave-udp")]
+    encoder.set_packet_boundary(crate::pyrowave_udp::active_packet_boundary().unwrap_or(0));
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 
@@ -1557,6 +1559,8 @@ fn check_qos(
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
     encoder.set_fps(video_qos.fps());
+    #[cfg(feature = "pyrowave-udp")]
+    encoder.set_packet_boundary(crate::pyrowave_udp::active_packet_boundary().unwrap_or(0));
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {

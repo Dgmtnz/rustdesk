@@ -185,6 +185,30 @@ async fn login_deadline(authorized: bool, started: Instant) {
     time::sleep_until(started + LOGIN_GRACE).await
 }
 
+#[cfg(feature = "pyrowave-udp")]
+type PyroWaveUdpServerSlot = Option<crate::pyrowave_udp::PyroWaveUdpServer>;
+#[cfg(not(feature = "pyrowave-udp"))]
+type PyroWaveUdpServerSlot = ();
+
+#[cfg(feature = "pyrowave-udp")]
+async fn recv_pyrowave_udp(
+    udp: &PyroWaveUdpServerSlot,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match udp {
+        Some(server) => server.socket().recv_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(feature = "pyrowave-udp"))]
+async fn recv_pyrowave_udp(
+    _udp: &PyroWaveUdpServerSlot,
+    _buf: &mut (),
+) -> std::io::Result<(usize, SocketAddr)> {
+    std::future::pending().await
+}
+
 lazy_static::lazy_static! {
     // Connections between accept and authorization, oldest first; see admit_unauthorized.
     static ref UNAUTHORIZED_CONNS: Mutex<Vec<(i32, IpAddr, Arc<UnauthorizedShared>)>> = Default::default();
@@ -472,6 +496,9 @@ pub struct Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+    #[cfg(feature = "pyrowave-udp")]
+    peer_ip: IpAddr,
+    pyrowave_udp: PyroWaveUdpServerSlot,
 }
 
 impl ConnInner {
@@ -673,6 +700,12 @@ impl Connection {
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
+            #[cfg(feature = "pyrowave-udp")]
+            peer_ip: hbb_common::try_into_v4(addr).ip(),
+            #[cfg(feature = "pyrowave-udp")]
+            pyrowave_udp: None,
+            #[cfg(not(feature = "pyrowave-udp"))]
+            pyrowave_udp: (),
         };
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
@@ -745,6 +778,11 @@ impl Connection {
         {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
+
+        #[cfg(feature = "pyrowave-udp")]
+        let mut udp_buf = [0u8; crate::pyrowave_udp::MAX_DATAGRAM_BUF];
+        #[cfg(not(feature = "pyrowave-udp"))]
+        let mut udp_buf = ();
 
         loop {
             tokio::select! {
@@ -1104,9 +1142,38 @@ impl Connection {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
+                    #[cfg(feature = "pyrowave-udp")]
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        if let Some(udp) = conn.pyrowave_udp.as_mut() {
+                            match udp.send_video_frame(vf).await {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    log::debug!("#{} PyroWave UDP send failed, falling back to TCP: {err}", id);
+                                }
+                            }
+                        }
+                    }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
+                    }
+                },
+                _udp_res = recv_pyrowave_udp(&conn.pyrowave_udp, &mut udp_buf) => {
+                    #[cfg(feature = "pyrowave-udp")]
+                    match _udp_res {
+                        Ok((n, src)) => {
+                            if let Some(udp) = conn.pyrowave_udp.as_mut() {
+                                if let Some(reply) = udp.on_datagram(&udp_buf[..n], src) {
+                                    if let Err(err) = udp.send_raw(&reply, src).await {
+                                        log::debug!("#{} PyroWave UDP reply failed: {err}", id);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::debug!("#{} PyroWave UDP recv_from error: {err}", id);
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -4180,6 +4247,42 @@ impl Connection {
                             }
                         }
                     }
+                    #[cfg(feature = "pyrowave-udp")]
+                    Some(misc::Union::PyrowaveUdp(cfg)) => {
+                        if self.authorized && self.is_remote() && self.allow_pyrowave_on_conn() {
+                            let local_ip = hbb_common::try_into_v4(self.stream.local_addr()).ip();
+                            match crate::pyrowave_udp::PyroWaveUdpServer::new(
+                                &cfg,
+                                self.peer_ip,
+                                Some(local_ip),
+                                self.inner.id(),
+                            )
+                            .await
+                            {
+                                Ok((server, reply_cfg)) => {
+                                    log::info!(
+                                        "#{} PyroWave UDP server bound on port {} (mtu={}, boundary={})",
+                                        self.inner.id(),
+                                        reply_cfg.udp_port,
+                                        reply_cfg.mtu,
+                                        server.packet_boundary(),
+                                    );
+                                    self.pyrowave_udp = Some(server);
+                                    let mut misc_out = Misc::new();
+                                    misc_out.set_pyrowave_udp(reply_cfg);
+                                    let mut msg_out = Message::new();
+                                    msg_out.set_misc(misc_out);
+                                    self.send(msg_out).await;
+                                }
+                                Err(err) => {
+                                    log::warn!(
+                                        "#{} failed to initialize PyroWave UDP server: {err:#}",
+                                        self.inner.id()
+                                    );
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
@@ -5477,6 +5580,8 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(feature = "pyrowave-udp")]
+        self.pyrowave_udp.take();
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -6398,6 +6503,7 @@ impl Connection {
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
+            Some(misc::Union::PyrowaveUdp(_)) => "misc.pyrowave_udp",
             Some(_) => "misc.other",
             None => "misc.empty",
         }

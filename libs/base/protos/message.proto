@@ -834,6 +834,15 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message PyroWaveUdpConfig {
+  uint32 udp_port = 1;
+  bytes session_key = 2;
+  uint64 session_id = 3;
+  bool allow_partial_frame = 4;
+  uint32 mtu = 5;
+  string host_hint = 6;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -877,6 +886,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    PyroWaveUdpConfig pyrowave_udp = 40;
   }
 }
 
