@@ -3055,7 +3055,7 @@ impl<T: InvokeUiSession> Remote<T> {
             .unwrap()
             .supported_encoding
             .pyrowave;
-        if !peer_supports_pyrowave || !scrap::pyrowave::is_available() {
+        if !peer_supports_pyrowave || !scrap::pyrowave::is_decode_available() {
             return;
         }
         self.pyrowave_udp_attempted = true;

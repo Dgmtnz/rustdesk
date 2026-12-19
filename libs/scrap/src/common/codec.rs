@@ -263,7 +263,7 @@ impl Encoder {
         let _all_support_pyrowave_decoding =
             decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_pyrowave > 0);
         #[cfg(feature = "pyrowave")]
-        let pyrowave_useable = _all_support_pyrowave_decoding && pyrowave::is_available();
+        let pyrowave_useable = _all_support_pyrowave_decoding && pyrowave::is_encode_available();
         #[cfg(not(feature = "pyrowave"))]
         let pyrowave_useable = false;
         let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
@@ -393,7 +393,7 @@ impl Encoder {
             encoding.h265 |= VRamEncoder::available(CodecFormat::H265).len() > 0;
         }
         #[cfg(feature = "pyrowave")]
-        if pyrowave::is_available() {
+        if pyrowave::is_encode_available() {
             encoding.pyrowave = true;
             if let Some(i444) = encoding.i444.as_mut() {
                 i444.pyrowave = true;
@@ -538,7 +538,7 @@ impl Decoder {
                 };
         }
         #[cfg(feature = "pyrowave")]
-        if pyrowave::is_available() {
+        if pyrowave::is_decode_available() {
             decoding.ability_pyrowave = 1;
             if let Some(i444) = decoding.i444.as_mut() {
                 i444.pyrowave = true;
@@ -699,6 +699,51 @@ impl Decoder {
 
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    pub fn set_async_pyrowave(&mut self, enable: bool) {
+        #[cfg(feature = "pyrowave")]
+        if let Some(decoder) = &mut self.pyrowave {
+            decoder.set_async_pipeline(enable);
+        }
+        #[cfg(not(feature = "pyrowave"))]
+        let _ = enable;
+    }
+
+    pub fn has_pending_pyrowave(&self) -> bool {
+        #[cfg(feature = "pyrowave")]
+        {
+            self.pyrowave
+                .as_ref()
+                .map_or(false, |decoder| decoder.has_pending_frame())
+        }
+        #[cfg(not(feature = "pyrowave"))]
+        {
+            false
+        }
+    }
+
+    pub fn flush_pending_pyrowave(
+        &mut self,
+        rgb: &mut ImageRgb,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        #[cfg(feature = "pyrowave")]
+        {
+            if let Some(decoder) = &mut self.pyrowave {
+                let decoded = decoder.flush_pending(rgb)?;
+                if decoded {
+                    *chroma = Some(decoder.chroma());
+                }
+                return Ok(decoded);
+            }
+            Ok(false)
+        }
+        #[cfg(not(feature = "pyrowave"))]
+        {
+            let _ = (rgb, chroma);
+            Ok(false)
+        }
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb

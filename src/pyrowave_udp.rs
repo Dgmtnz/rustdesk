@@ -1353,7 +1353,7 @@ mod tests {
     async fn test_udp_loopback_handshake_and_pyrowave_packet_loss_recovery() {
         let _registry_guard = TEST_REGISTRY_LOCK.lock().await;
         assert!(
-            pyrowave::is_available(),
+            pyrowave::is_encode_available() && pyrowave::is_decode_available(),
             "PyroWave Vulkan library/GPU must be available for UDP loopback recovery test"
         );
 

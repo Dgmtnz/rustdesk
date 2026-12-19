@@ -1233,7 +1233,7 @@ pub fn supported_hwdecodings() -> (bool, bool, bool) {
         }
     }
     #[cfg(feature = "pyrowave")]
-    let pyrowave = scrap::pyrowave::is_available();
+    let pyrowave = scrap::pyrowave::is_decode_available();
     #[cfg(not(feature = "pyrowave"))]
     let pyrowave = false;
     (h264, h265, pyrowave)

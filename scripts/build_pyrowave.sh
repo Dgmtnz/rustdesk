@@ -138,6 +138,14 @@ if [[ "${DO_UPDATE}" -eq 1 || ! -f "${SRC_DIR}/Granite/CMakeLists.txt" ]]; then
   )
 fi
 
+GRANITE_PATCH="${SCRIPT_DIR}/patches/granite-cachedhost-readback.patch"
+if [[ -f "${GRANITE_PATCH}" && -d "${SRC_DIR}/Granite/.git" ]]; then
+  if git -C "${SRC_DIR}/Granite" apply --check "${GRANITE_PATCH}" 2>/dev/null; then
+    echo "==> Applying Granite CachedHost readback patch"
+    git -C "${SRC_DIR}/Granite" apply "${GRANITE_PATCH}"
+  fi
+fi
+
 if [[ "${DO_CLEAN}" -eq 1 && -d "${BUILD_DIR}" ]]; then
   echo "==> Cleaning build directory ${BUILD_DIR}"
   rm -rf "${BUILD_DIR}"

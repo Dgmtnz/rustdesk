@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub const PYROWAVE_API_VERSION_MAJOR: u32 = 1;
+pub const PYROWAVE_MAX_FRAME_CONTEXTS: usize = 2;
 
 pub type pyrowave_result = i32;
 pub const PYROWAVE_SUCCESS: pyrowave_result = 0;
@@ -583,29 +584,84 @@ fn load_candidates() -> Option<PyroWaveLib> {
     None
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PyroWaveCaps {
+    pub encode: bool,
+    pub decode: bool,
+}
+
 static PYROWAVE_LIB: OnceLock<Option<PyroWaveLib>> = OnceLock::new();
-static PYROWAVE_AVAILABLE: OnceLock<bool> = OnceLock::new();
+static PYROWAVE_CAPS: OnceLock<PyroWaveCaps> = OnceLock::new();
 
 /// Returns the loaded PyroWave shared library, or `None` if unavailable or incompatible.
 pub fn load() -> Option<&'static PyroWaveLib> {
     PYROWAVE_LIB.get_or_init(load_candidates).as_ref()
 }
 
-/// Probes once whether `libpyrowave-shared` can be loaded and a default Vulkan device created.
-pub fn probe_available() -> bool {
-    *PYROWAVE_AVAILABLE.get_or_init(|| {
+/// Probes once whether `libpyrowave-shared` can create a default Vulkan device and
+/// initialize PyroWave's encoder and decoder pipelines independently.
+pub fn probe_capabilities() -> PyroWaveCaps {
+    *PYROWAVE_CAPS.get_or_init(|| {
         let Some(lib) = load() else {
-            return false;
+            return PyroWaveCaps::default();
         };
         let mut device: pyrowave_device = std::ptr::null_mut();
         let res = unsafe { (lib.create_default_device)(&mut device) };
-        if res == PYROWAVE_SUCCESS && !device.is_null() {
-            unsafe { (lib.device_destroy)(device) };
+        if res != PYROWAVE_SUCCESS || device.is_null() {
+            log::info!("PyroWave Vulkan device probe failed: result={res}");
+            return PyroWaveCaps::default();
+        }
+
+        const PROBE_DIM: c_int = 128;
+
+        let enc_info = pyrowave_encoder_create_info {
+            device,
+            width: PROBE_DIM,
+            height: PROBE_DIM,
+            chroma: PYROWAVE_CHROMA_SUBSAMPLING_420,
+        };
+        let mut encoder: pyrowave_encoder = std::ptr::null_mut();
+        let enc_res = unsafe { (lib.encoder_create)(&enc_info, &mut encoder) };
+        let encode = if enc_res == PYROWAVE_SUCCESS && !encoder.is_null() {
+            unsafe { (lib.encoder_destroy)(encoder) };
             true
         } else {
-            log::info!("PyroWave Vulkan device probe failed: result={res}");
+            if !encoder.is_null() {
+                unsafe { (lib.encoder_destroy)(encoder) };
+            }
+            log::info!("PyroWave Vulkan encoder probe failed: result={enc_res}");
             false
-        }
+        };
+
+        let fragment_path = unsafe { (lib.decoder_device_prefers_fragment_path)(device) };
+        let dec_info = pyrowave_decoder_create_info {
+            device,
+            width: PROBE_DIM,
+            height: PROBE_DIM,
+            chroma: PYROWAVE_CHROMA_SUBSAMPLING_420,
+            fragment_path,
+        };
+        let mut decoder: pyrowave_decoder = std::ptr::null_mut();
+        let dec_res = unsafe { (lib.decoder_create)(&dec_info, &mut decoder) };
+        let decode = if dec_res == PYROWAVE_SUCCESS && !decoder.is_null() {
+            unsafe { (lib.decoder_destroy)(decoder) };
+            true
+        } else {
+            if !decoder.is_null() {
+                unsafe { (lib.decoder_destroy)(decoder) };
+            }
+            log::info!(
+                "PyroWave Vulkan decoder probe failed: result={dec_res}, fragment_path={fragment_path}"
+            );
+            false
+        };
+
+        unsafe { (lib.device_destroy)(device) };
+
+        log::info!(
+            "PyroWave Vulkan probe: encode={encode}, decode={decode}, fragment_path={fragment_path}"
+        );
+        PyroWaveCaps { encode, decode }
     })
 }
 

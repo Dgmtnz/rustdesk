@@ -68,10 +68,22 @@ fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-/// Returns whether `libpyrowave-shared` is present, a Vulkan device can be initialized,
-/// and PyroWave has not been disabled after a runtime failure.
+pub use crate::pyrowave_dl::{probe_capabilities, PyroWaveCaps};
+
+/// Returns whether PyroWave Vulkan encoding is available and has not been disabled
+/// after a runtime encoder failure.
+pub fn is_encode_available() -> bool {
+    !PYROWAVE_RUNTIME_DISABLED.load(Ordering::Relaxed) && pyrowave_dl::probe_capabilities().encode
+}
+
+/// Returns whether PyroWave Vulkan decoding is available.
+pub fn is_decode_available() -> bool {
+    pyrowave_dl::probe_capabilities().decode
+}
+
+/// Returns whether either PyroWave Vulkan encoding or decoding is available.
 pub fn is_available() -> bool {
-    !PYROWAVE_RUNTIME_DISABLED.load(Ordering::Relaxed) && pyrowave_dl::probe_available()
+    is_encode_available() || is_decode_available()
 }
 
 /// Decoded fields of a PyroWave `BitstreamSequenceHeader` (start-of-frame packet prefix).
@@ -840,6 +852,10 @@ pub struct PyroWaveDecoder {
     width: usize,
     height: usize,
     is_i444: bool,
+    output_i444: bool,
+    async_pipeline: bool,
+    pending_ctx: Option<usize>,
+    next_ctx: usize,
     plane_y: Vec<u8>,
     plane_u: Vec<u8>,
     plane_v: Vec<u8>,
@@ -850,6 +866,7 @@ unsafe impl Send for PyroWaveDecoder {}
 
 impl Drop for PyroWaveDecoder {
     fn drop(&mut self) {
+        self.drain_pending_discard();
         unsafe {
             if !self.decoder.is_null() {
                 (self.lib.decoder_destroy)(self.decoder);
@@ -881,14 +898,46 @@ impl PyroWaveDecoder {
             width: 0,
             height: 0,
             is_i444: false,
+            output_i444: false,
+            async_pipeline: false,
+            pending_ctx: None,
+            next_ctx: 0,
             plane_y: Vec::new(),
             plane_u: Vec::new(),
             plane_v: Vec::new(),
         })
     }
 
+    /// Enables or disables double-buffered async GPU->CPU decode pipelining.
+    /// Defaults to `false` (synchronous decode per call).
+    pub fn set_async_pipeline(&mut self, enable: bool) {
+        if !enable && self.async_pipeline {
+            self.drain_pending_discard();
+        }
+        self.async_pipeline = enable;
+    }
+
+    /// Returns `true` if a frame has been submitted asynchronously to the GPU and has not yet
+    /// been completed into an output `ImageRgb`.
+    pub fn has_pending_frame(&self) -> bool {
+        self.pending_ctx.is_some()
+    }
+
+    /// Completes any pending async GPU decode into `rgb`.
+    /// Returns `Ok(true)` if a pending frame was completed, `Ok(false)` if none was pending.
+    pub fn flush_pending(&mut self, rgb: &mut ImageRgb) -> ResultType<bool> {
+        let Some(prev_ctx) = self.pending_ctx.take() else {
+            return Ok(false);
+        };
+        if self.decoder.is_null() {
+            return Ok(false);
+        }
+        self.complete_ctx(prev_ctx, rgb)?;
+        Ok(true)
+    }
+
     pub fn chroma(&self) -> Chroma {
-        if self.is_i444 {
+        if self.output_i444 {
             Chroma::I444
         } else {
             Chroma::I420
@@ -909,6 +958,91 @@ impl PyroWaveDecoder {
         }
     }
 
+    fn validate_dimensions(width: usize, height: usize, is_i444: bool) -> ResultType<()> {
+        if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+            bail!("invalid pyrowave frame dimensions: {width}x{height}");
+        }
+        if !is_i444 && (width % 2 != 0 || height % 2 != 0) {
+            bail!("pyrowave I420 decoder requires even dimensions: {width}x{height}");
+        }
+        Ok(())
+    }
+
+    fn build_cpu_buffer(&mut self) -> pyrowave_cpu_buffer {
+        let uv_w = if self.is_i444 {
+            self.width
+        } else {
+            self.width / 2
+        };
+        pyrowave_cpu_buffer {
+            data: [
+                self.plane_y.as_mut_ptr() as *mut c_void,
+                self.plane_u.as_mut_ptr() as *mut c_void,
+                self.plane_v.as_mut_ptr() as *mut c_void,
+            ],
+            row_stride_in_bytes: [self.width, uv_w, uv_w],
+            plane_size_in_bytes: [self.plane_y.len(), self.plane_u.len(), self.plane_v.len()],
+            width: self.width as c_int,
+            height: self.height as c_int,
+            format: if self.is_i444 {
+                PYROWAVE_CPU_BUFFER_FORMAT_YUV444P
+            } else {
+                PYROWAVE_CPU_BUFFER_FORMAT_YUV420P
+            },
+        }
+    }
+
+    fn convert_planes_to_rgb(&mut self, rgb: &mut ImageRgb) {
+        let uv_w = if self.is_i444 {
+            self.width
+        } else {
+            self.width / 2
+        };
+        let image = DecodedPlanes {
+            width: self.width,
+            height: self.height,
+            uv_stride: uv_w,
+            is_i444: self.is_i444,
+            y: &mut self.plane_y,
+            u: &mut self.plane_u,
+            v: &mut self.plane_v,
+        };
+        image.to(rgb);
+        self.output_i444 = self.is_i444;
+    }
+
+    fn complete_ctx(&mut self, ctx: usize, rgb: &mut ImageRgb) -> ResultType<()> {
+        debug_assert!(ctx < PYROWAVE_MAX_FRAME_CONTEXTS);
+        let cpu_buf = self.build_cpu_buffer();
+        let res = unsafe {
+            (self.lib.decoder_decode_cpu_buffer_complete)(self.decoder, &cpu_buf, ctx as c_int)
+        };
+        if res != PYROWAVE_SUCCESS {
+            bail!("pyrowave_decoder_decode_cpu_buffer_complete(ctx={ctx}) failed: {res}");
+        }
+        self.convert_planes_to_rgb(rgb);
+        Ok(())
+    }
+
+    fn drain_pending_discard(&mut self) {
+        if let Some(prev_ctx) = self.pending_ctx.take() {
+            if !self.decoder.is_null() {
+                let cpu_buf = self.build_cpu_buffer();
+                let res = unsafe {
+                    (self.lib.decoder_decode_cpu_buffer_complete)(
+                        self.decoder,
+                        &cpu_buf,
+                        prev_ctx as c_int,
+                    )
+                };
+                if res != PYROWAVE_SUCCESS {
+                    log::debug!("pyrowave drain pending ctx={prev_ctx} returned {res}");
+                }
+            }
+            self.next_ctx = 0;
+        }
+    }
+
     fn ensure_decoder(&mut self, width: usize, height: usize, is_i444: bool) -> ResultType<()> {
         if !self.decoder.is_null()
             && self.width == width
@@ -918,12 +1052,10 @@ impl PyroWaveDecoder {
             return Ok(());
         }
 
-        if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
-            bail!("invalid pyrowave frame dimensions: {width}x{height}");
-        }
-        if !is_i444 && (width % 2 != 0 || height % 2 != 0) {
-            bail!("pyrowave I420 decoder requires even dimensions: {width}x{height}");
-        }
+        Self::validate_dimensions(width, height, is_i444)?;
+
+        // Wait on any in-flight GPU readback before destroying the old decoder and resizing planes.
+        self.drain_pending_discard();
 
         if !self.decoder.is_null() {
             unsafe { (self.lib.decoder_destroy)(self.decoder) };
@@ -957,6 +1089,8 @@ impl PyroWaveDecoder {
         self.width = width;
         self.height = height;
         self.is_i444 = is_i444;
+        self.pending_ctx = None;
+        self.next_ctx = 0;
         log::info!(
             "pyrowave decoder initialized: {width}x{height}, i444={is_i444}, fragment_path={}",
             self.fragment_path
@@ -965,7 +1099,8 @@ impl PyroWaveDecoder {
     }
 
     /// Pushes PyroWave bitstream packets and decodes into `rgb` when ready.
-    /// Returns `Ok(true)` if a frame was decoded into `rgb`, `Ok(false)` if more packets are needed.
+    /// Returns `Ok(true)` if a frame was decoded into `rgb`, `Ok(false)` if more packets are needed
+    /// or the frame was submitted into the async GPU decode pipeline.
     pub fn decode(
         &mut self,
         data: &[EncodedVideoFrame],
@@ -976,14 +1111,29 @@ impl PyroWaveDecoder {
             return Ok(false);
         }
 
+        let mut delivered_prev = false;
         let mut saw_sequence_header = false;
         if let Some(hdr) = parse_sequence_header(&data[0].data) {
-            self.ensure_decoder(hdr.width as usize, hdr.height as usize, hdr.is_i444)?;
+            let new_w = hdr.width as usize;
+            let new_h = hdr.height as usize;
+            let needs_recreate = self.decoder.is_null()
+                || self.width != new_w
+                || self.height != new_h
+                || self.is_i444 != hdr.is_i444;
+            if needs_recreate {
+                Self::validate_dimensions(new_w, new_h, hdr.is_i444)?;
+                // Complete any in-flight frame using the matching old buffer geometry before
+                // tearing down `self.decoder` so resolution/chroma switches never drop a frame.
+                if self.pending_ctx.is_some() {
+                    delivered_prev = self.flush_pending(rgb)?;
+                }
+                self.ensure_decoder(new_w, new_h, hdr.is_i444)?;
+            }
             saw_sequence_header = true;
         }
 
         if self.decoder.is_null() {
-            return Ok(false);
+            return Ok(delivered_prev);
         }
 
         // Reset parser sequence state when a start-of-frame header arrives so an encoder restart
@@ -1029,50 +1179,61 @@ impl PyroWaveDecoder {
         };
 
         if !ready {
-            return Ok(false);
+            return Ok(delivered_prev);
         }
 
-        let uv_w = if self.is_i444 {
-            self.width
-        } else {
-            self.width / 2
-        };
-        let cpu_buf = pyrowave_cpu_buffer {
-            data: [
-                self.plane_y.as_mut_ptr() as *mut c_void,
-                self.plane_u.as_mut_ptr() as *mut c_void,
-                self.plane_v.as_mut_ptr() as *mut c_void,
-            ],
-            row_stride_in_bytes: [self.width, uv_w, uv_w],
-            plane_size_in_bytes: [self.plane_y.len(), self.plane_u.len(), self.plane_v.len()],
-            width: self.width as c_int,
-            height: self.height as c_int,
-            format: if self.is_i444 {
-                PYROWAVE_CPU_BUFFER_FORMAT_YUV444P
-            } else {
-                PYROWAVE_CPU_BUFFER_FORMAT_YUV420P
-            },
-        };
-
-        let res = unsafe {
-            (self.lib.decoder_decode_cpu_buffer_synchronous)(self.decoder, &cpu_buf)
-        };
-        if res != PYROWAVE_SUCCESS {
-            bail!("pyrowave_decoder_decode_cpu_buffer_synchronous failed: {res}");
+        if !self.async_pipeline {
+            let cpu_buf = self.build_cpu_buffer();
+            let res = unsafe {
+                (self.lib.decoder_decode_cpu_buffer_synchronous)(self.decoder, &cpu_buf)
+            };
+            if res != PYROWAVE_SUCCESS {
+                bail!("pyrowave_decoder_decode_cpu_buffer_synchronous failed: {res}");
+            }
+            self.convert_planes_to_rgb(rgb);
+            return Ok(true);
         }
 
-        let image = DecodedPlanes {
-            width: self.width,
-            height: self.height,
-            uv_stride: uv_w,
-            is_i444: self.is_i444,
-            y: &mut self.plane_y,
-            u: &mut self.plane_u,
-            v: &mut self.plane_v,
-        };
-        image.to(rgb);
+        match self.pending_ctx {
+            None => {
+                let cur_ctx = self.next_ctx % PYROWAVE_MAX_FRAME_CONTEXTS;
+                let cpu_buf = self.build_cpu_buffer();
+                let res = unsafe {
+                    (self.lib.decoder_decode_cpu_buffer_async)(
+                        self.decoder,
+                        &cpu_buf,
+                        cur_ctx as c_int,
+                    )
+                };
+                if res != PYROWAVE_SUCCESS {
+                    bail!("pyrowave_decoder_decode_cpu_buffer_async(ctx={cur_ctx}) failed: {res}");
+                }
+                self.pending_ctx = Some(cur_ctx);
+                self.next_ctx = 1 - cur_ctx;
+                Ok(delivered_prev)
+            }
+            Some(prev_ctx) => {
+                // Submit the new frame on the alternate context first so GPU decode+copy of
+                // frame N overlaps with CPU readback and YUV->RGB conversion of frame N-1.
+                let cur_ctx = 1 - prev_ctx;
+                let cpu_buf = self.build_cpu_buffer();
+                let res = unsafe {
+                    (self.lib.decoder_decode_cpu_buffer_async)(
+                        self.decoder,
+                        &cpu_buf,
+                        cur_ctx as c_int,
+                    )
+                };
+                if res != PYROWAVE_SUCCESS {
+                    bail!("pyrowave_decoder_decode_cpu_buffer_async(ctx={cur_ctx}) failed: {res}");
+                }
+                self.pending_ctx = Some(cur_ctx);
+                self.next_ctx = 1 - cur_ctx;
 
-        Ok(true)
+                self.complete_ctx(prev_ctx, rgb)?;
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -1619,12 +1780,20 @@ mod tests {
                 ..Default::default()
             },
         ));
-        if is_available() {
+        if is_encode_available() {
             assert_eq!(Encoder::negotiated_codec(), CodecFormat::PyroWave);
+            assert!(Encoder::supported_encoding().pyrowave);
 
-            // 2b) Runtime disable forces is_available() == false and Check renegotiates away from PyroWave.
+            // 2b) Runtime disable forces is_encode_available() == false (while leaving decode
+            // unaffected) and Check renegotiates away from PyroWave.
             PYROWAVE_RUNTIME_DISABLED.store(true, Ordering::Relaxed);
-            assert!(!is_available());
+            assert!(!is_encode_available());
+            assert!(!Encoder::supported_encoding().pyrowave);
+            assert_eq!(
+                is_decode_available(),
+                probe_capabilities().decode,
+                "encoder runtime disable must not disable decoding"
+            );
             Encoder::update(EncodingUpdate::Check);
             assert_ne!(
                 Encoder::negotiated_codec(),
@@ -1632,7 +1801,7 @@ mod tests {
                 "runtime disable + Check must fall back away from PyroWave"
             );
             PYROWAVE_RUNTIME_DISABLED.store(false, Ordering::Relaxed);
-            assert!(is_available());
+            assert!(is_encode_available());
         } else {
             assert_ne!(Encoder::negotiated_codec(), CodecFormat::PyroWave);
         }
@@ -1650,6 +1819,244 @@ mod tests {
         assert_ne!(Encoder::negotiated_codec(), CodecFormat::PyroWave);
 
         Encoder::update(EncodingUpdate::Remove(peer_id));
+    }
+
+    #[test]
+    fn test_probe_capabilities_reports_encode_and_decode() {
+        let _guard = DISABLE_TEST_LOCK.read().unwrap();
+        let caps = probe_capabilities();
+        assert_eq!(caps, probe_capabilities(), "probe_capabilities must be cached");
+        assert!(
+            caps.encode && caps.decode,
+            "expected both encode and decode Vulkan pipelines to succeed on host GPU, got {:?}",
+            caps
+        );
+        assert!(is_encode_available());
+        assert!(is_decode_available());
+        assert!(is_available());
+        println!("[test_probe_capabilities_reports_encode_and_decode] caps={caps:?}");
+    }
+
+    fn make_synthetic_bgra_frame(w: usize, h: usize, frame_idx: usize) -> Vec<u8> {
+        let mut bgra = vec![0u8; w * h * 4];
+        let shift = (frame_idx * 37) % w.max(1);
+        let tint = ((frame_idx * 29) % 80) as u8;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let sx = (x + shift) % w.max(1);
+                let gx = (sx * 200 / w.max(1)) as u8;
+                let gy = (y * 200 / h.max(1)) as u8;
+                let bar = if ((sx / 32) + (y / 32)) % 2 == 0 { 36 } else { 0 };
+                let r = gx.saturating_add(bar).saturating_add(tint / 2);
+                let g = gy.saturating_add(bar / 2);
+                let b = (220u8.saturating_sub(gx / 2)).saturating_sub(gy / 4);
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = 255;
+            }
+        }
+        bgra
+    }
+
+    #[test]
+    fn test_async_pipeline_roundtrip_and_idle_flush() {
+        let _guard = DISABLE_TEST_LOCK.read().unwrap();
+        assert!(
+            is_encode_available() && is_decode_available(),
+            "PyroWave Vulkan encode+decode must be available for async pipeline test"
+        );
+
+        // Prepare 5 distinct 640x360 I420 frames.
+        let (w1, h1) = (640usize, 360usize);
+        let mut enc1 = PyroWaveEncoder::new(
+            EncoderCfg::PyroWave(PyroWaveEncoderConfig {
+                width: w1,
+                height: h1,
+                quality: 1.5,
+                keyframe_interval: None,
+                packet_boundary: None,
+            }),
+            false,
+        )
+        .expect("create 640x360 I420 encoder");
+        let fmt1 = enc1.yuvfmt();
+        let mut bgra_420 = Vec::with_capacity(5);
+        let mut pkts_420 = Vec::with_capacity(5);
+        for i in 0..5 {
+            let bgra = make_synthetic_bgra_frame(w1, h1, i);
+            let yuv = bgra_to_i420(&bgra, &fmt1);
+            let pkts = enc1
+                .encode_yuv(&yuv, (i as i64) * 16)
+                .expect("encode 640x360 I420 frame");
+            bgra_420.push(bgra);
+            pkts_420.push(pkts);
+        }
+
+        // Prepare 2 distinct 320x240 I444 frames for mid-stream resolution + chroma switch.
+        let (w2, h2) = (320usize, 240usize);
+        let mut enc2 = PyroWaveEncoder::new(
+            EncoderCfg::PyroWave(PyroWaveEncoderConfig {
+                width: w2,
+                height: h2,
+                quality: 1.5,
+                keyframe_interval: None,
+                packet_boundary: None,
+            }),
+            true,
+        )
+        .expect("create 320x240 I444 encoder");
+        let fmt2 = enc2.yuvfmt();
+        let bgra_444 = vec![
+            make_synthetic_i444_desktop(w2, h2),
+            make_synthetic_bgra_frame(w2, h2, 7),
+        ];
+        let pkts_444: Vec<_> = bgra_444
+            .iter()
+            .enumerate()
+            .map(|(i, bgra)| {
+                let yuv = bgra_to_i444(bgra, &fmt2);
+                enc2.encode_yuv(&yuv, 100 + (i as i64) * 16)
+                    .expect("encode 320x240 I444 frame")
+            })
+            .collect();
+
+        let mut dec = PyroWaveDecoder::new().expect("create decoder");
+        let mut rgb = ImageRgb::new(ImageFormat::ARGB, 1);
+        assert!(!dec.has_pending_frame());
+        assert!(!dec.flush_pending(&mut rgb).expect("empty flush"));
+
+        dec.set_async_pipeline(true);
+
+        // Push 5 I420 frames: frame 0 primes the GPU pipeline; frames 1..=4 deliver 0..=3 in order.
+        let mut min_psnr_420 = f64::INFINITY;
+        for i in 0..5 {
+            let ready = dec
+                .decode(&pkts_420[i], &mut rgb, false)
+                .expect("async decode I420");
+            assert!(
+                dec.has_pending_frame(),
+                "frame {} should leave a pending async GPU decode",
+                i
+            );
+            if i == 0 {
+                assert!(
+                    !ready,
+                    "first async frame should prime GPU without returning an image yet"
+                );
+            } else {
+                assert!(ready, "steady-state frame {i} should deliver frame {}", i - 1);
+                assert_eq!((rgb.w, rgb.h), (w1, h1));
+                assert_eq!(dec.chroma(), Chroma::I420);
+                let psnr = compute_psnr_argb(&bgra_420[i - 1], &rgb.raw, w1, h1);
+                min_psnr_420 = min_psnr_420.min(psnr);
+                assert!(
+                    psnr > 30.0,
+                    "expected async I420 frame {} RGB PSNR > 30 dB, got {:.2}",
+                    i - 1,
+                    psnr
+                );
+            }
+        }
+
+        // Switch mid-stream to 320x240 I444 while I420 frame 4 is still pending on GPU.
+        // Must complete frame 4 using the old buffer geometry before recreating the decoder.
+        let delivered_frame4 = dec
+            .decode(&pkts_444[0], &mut rgb, false)
+            .expect("mid-stream switch to 320x240 I444");
+        assert!(
+            delivered_frame4,
+            "mid-stream switch must deliver the pending 640x360 I420 frame 4"
+        );
+        assert_eq!((rgb.w, rgb.h), (w1, h1));
+        assert_eq!(dec.chroma(), Chroma::I420);
+        assert!(
+            dec.has_pending_frame(),
+            "new 320x240 I444 frame 0 should now be pending on GPU"
+        );
+        let psnr_frame4 = compute_psnr_argb(&bgra_420[4], &rgb.raw, w1, h1);
+        min_psnr_420 = min_psnr_420.min(psnr_frame4);
+        assert!(
+            psnr_frame4 > 30.0,
+            "expected pending I420 frame 4 RGB PSNR > 30 dB, got {:.2}",
+            psnr_frame4
+        );
+
+        // Push second 320x240 I444 frame -> delivers I444 frame 0 and queues I444 frame 1.
+        let delivered_444_0 = dec
+            .decode(&pkts_444[1], &mut rgb, false)
+            .expect("async decode second I444 frame");
+        assert!(delivered_444_0);
+        assert_eq!((rgb.w, rgb.h), (w2, h2));
+        assert_eq!(dec.chroma(), Chroma::I444);
+        assert!(dec.has_pending_frame());
+        let psnr_444_0 = compute_psnr_argb(&bgra_444[0], &rgb.raw, w2, h2);
+        assert!(
+            psnr_444_0 > 30.0,
+            "expected async I444 frame 0 RGB PSNR > 30 dB, got {:.2}",
+            psnr_444_0
+        );
+
+        // Idle flush completes final 320x240 I444 frame 1 with zero stall.
+        let flushed = dec
+            .flush_pending(&mut rgb)
+            .expect("flush final pending I444 frame");
+        assert!(flushed, "flush_pending must deliver the final pending frame");
+        assert!(
+            !dec.has_pending_frame(),
+            "has_pending_frame must be false after flush"
+        );
+        assert_eq!((rgb.w, rgb.h), (w2, h2));
+        assert_eq!(dec.chroma(), Chroma::I444);
+        let psnr_444_1 = compute_psnr_argb(&bgra_444[1], &rgb.raw, w2, h2);
+        assert!(
+            psnr_444_1 > 30.0,
+            "expected flushed I444 frame 1 RGB PSNR > 30 dB, got {:.2}",
+            psnr_444_1
+        );
+        assert!(
+            !dec.flush_pending(&mut rgb).expect("second idle flush"),
+            "subsequent flush_pending must return false"
+        );
+
+        // Verify codec::Decoder async wrapper methods end-to-end as well.
+        let mut codec_dec = crate::codec::Decoder::new(CodecFormat::PyroWave, None);
+        assert!(codec_dec.valid());
+        codec_dec.set_async_pyrowave(true);
+        assert!(!codec_dec.has_pending_pyrowave());
+        let vf = PyroWaveEncoder::create_video_frame(pkts_420[0].clone());
+        let mut tex = crate::ImageTexture::default();
+        let mut pixelbuffer = true;
+        let mut chroma = None;
+        let ok = codec_dec
+            .handle_video_frame(
+                vf.union.as_ref().unwrap(),
+                &mut rgb,
+                &mut tex,
+                &mut pixelbuffer,
+                &mut chroma,
+            )
+            .expect("codec::Decoder async handle_video_frame");
+        assert!(!ok);
+        assert!(codec_dec.has_pending_pyrowave());
+        let flushed = codec_dec
+            .flush_pending_pyrowave(&mut rgb, &mut chroma)
+            .expect("codec::Decoder flush_pending_pyrowave");
+        assert!(flushed);
+        assert!(!codec_dec.has_pending_pyrowave());
+        assert_eq!(chroma, Some(Chroma::I420));
+        let psnr_wrapper = compute_psnr_argb(&bgra_420[0], &rgb.raw, w1, h1);
+        assert!(
+            psnr_wrapper > 30.0,
+            "expected codec::Decoder flushed frame PSNR > 30 dB, got {:.2}",
+            psnr_wrapper
+        );
+
+        println!(
+            "[test_async_pipeline_roundtrip_and_idle_flush] 5x 640x360 I420 min_RGB_PSNR={:.2}dB -> 2x 320x240 I444 RGB_PSNR=({:.2}dB, {:.2}dB)",
+            min_psnr_420, psnr_444_0, psnr_444_1
+        );
     }
 
     #[cfg(all(target_os = "linux", feature = "drm"))]
